@@ -44,7 +44,7 @@ Each horizontal step is a 10'000-point packet, and multiplies the amplitude by 1
 ![alt text](docs/float.webp)
 Packing of float values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18), continuous-green is lossy 0.01 % tolerance, dotted-green is lossless.
 
-## C++ Example
+## C++ example
 
 ```jsonc
 {
@@ -110,4 +110,68 @@ reader.parse([](const Niblp::Value& value) {
         }
     });
 });
+```
+
+## Python example
+
+```jsonc
+{
+  "number": 123,
+  "array": [
+    "string",
+    null,
+    {}
+  ]
+}
+```
+
+```py
+from NibblePack import Writer
+
+writer = Writer()
+writer.map(lambda writer:
+    writer
+    .key("number").value(123)
+    .key("array").array(lambda writer:
+        writer
+        .value("string")
+        .value(None)
+        .map(None)
+    )
+)
+writer.buffer
+len(writer.buffer)
+```
+
+```py
+from NibblePack import Reader
+
+def parse_number(value):
+    if not value.is_number():
+        return
+    assert value.as_int() == 123
+    assert value.as_float32() == 123.0
+
+def parse_array_item(index, value):
+    match index:
+        case 0:
+            assert value.is_string()
+        case 1:
+            assert value.is_null()
+        case 2:
+            assert value.is_map()
+
+reader = Reader()
+reader.assign(writer.buffer)
+reader.parse(lambda value:
+    value.is_map()
+    and value.map(lambda key, value:
+        key.is_string()
+        and (key.as_string() != "number" or parse_number(value))
+        and (key.as_string() != "array" or (
+            value.is_array()
+            and value.array(parse_array_item)
+        ))
+    )
+)
 ```
