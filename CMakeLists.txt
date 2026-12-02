@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.12)
 
 project(NibblePack C CXX)
 
-set(NibblePackCppLib ON)
+option(NibblePackCppLib "Build NibblePack C++ lib" ON)
 
 if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
     message(STATUS "NibblePack Development")
@@ -13,7 +13,7 @@ if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
         "TestNibblePackCpp11"
     )
 
-    set(NibblePackCppTests ON)
+    option(NibblePackCppTests "Build NibblePack C++ tests" ON)
     set(BUILD_SHARED_LIBS FALSE)
 endif()
 

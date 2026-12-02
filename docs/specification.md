@@ -17,10 +17,11 @@
 ## 2. Grammar
 
 ```abnf
-stream     := Tag                          ; one top-level value
+stream     := Version? Tag                 ; one top-level value
 element    := TagV                         ; inside containers
-special    := TagV::Tag Tag                ; False .. ResetToIntZero
+special    := TagV::Tag Tag                ; False .. IntZero
 chain-special := TagV::Tag Tag::ResetTo TagR   ; three nibbles: E, D, TagR
+Version    := Tag::Version nibble          ; container version 0..15 (§3)
 container  := (TagV::Tag)? (Array | Map) element* TagV::End
 ```
 
@@ -51,17 +52,17 @@ Emitted at the top level, and after `TagV::Tag` for nested values.
 1000  pInf              +infinity, the chains are not touched
 1001  mInf              -infinity, the chains are not touched
 1010  ResetToValue      the chain resets by the next TagV (see §5/§6)
-1011  ResetToFloatZero  +0.0 decoded; pushed into the float chain (§6)
-1100  ResetToIntZero    0 decoded; pushed into the int chain (§5)
+1011  FloatZero         +0.0 decoded; pushed into the float chain (§6)
+1100  IntZero           0 decoded; pushed into the int chain (§5)
 1101  ResetTo           one TagR nibble follows (see §5)
-1110  Reserved_0        must not appear on the wire
+1110  Version           one nibble follows: the container version, 0..15
 1111  End               end of container / end of stream
 ```
 
 `TagR` (after `Tag::ResetTo`): `0000` Int32Min, `0001` Int32Max,
 `0010` UInt32Max, `0011` Int64Min, `0100` Int64Max, `0101` UInt64Max.
 The decoded `TagR` constant re-seeds both int chain values; the zero
-constants (`ResetToIntZero` / `ResetToFloatZero`) instead shift the chain
+constants (`IntZero` / `FloatZero`) instead shift the chain
 like a delta with the value 0 (§5).
 
 ## 4. TagV (the value nibble: container elements)
@@ -98,7 +99,7 @@ Any overflow of the Int65 arithmetic forces the absolute encoding. Also, the abs
 - after a **delta**: `p2 <- p1`, `p1 <- value` (second order);
 - after an **absolute or reset**: `p1 = p2 = value` (the next delta
   degenerates to a first difference);
-- the **zero constants** (`ResetToIntZero` / `ResetToFloatZero`) follow the
+- the **zero constants** (`IntZero` / `FloatZero`) follow the
   delta rule with the value `0`: `p2 <- p1`, `p1 <- 0`, pushed into the
   respective chain (the size chain inside a bytes header). The second-order
   prediction continues through the zero, so on a linear crossing it hits the
@@ -126,7 +127,7 @@ Any overflow of the Int65 arithmetic forces the absolute encoding. Also, the abs
 
 Fired only when **cheaper** than the chosen delta/absolute encoding:
 
-- value `0` => `TagV::Tag` + `Tag::ResetToIntZero` — 2 nibbles;
+- value `0` => `TagV::Tag` + `Tag::IntZero` — 2 nibbles;
 - one of the six extremes => `TagV::Tag` + `Tag::ResetTo` + TagR — 3 nibbles.
 
 ### Absolute
@@ -146,7 +147,7 @@ x = bits(q) XOR bits(P)        ; raw IEEE bits of the quantized value
 
 - `x == 0` => **VarFloat0** (`1100`): the value equals the prediction; the
   chain pushes `P`. No field follows.
-- `q == 0` => `TagV::Tag` + `Tag::ResetToFloatZero`: decodes +0.0 and pushes
+- `q == 0` => `TagV::Tag` + `Tag::FloatZero`: decodes +0.0 and pushes
   zero into the chain (`p2 <- p1`, `p1 <- 0`).
 - otherwise => **VarFloat1** (`1101`):
   - `lead = countl_zero(x)`, `trail = countr_zero(x)`,
@@ -233,7 +234,7 @@ or an absolute after a reset — the value chain is not touched.
 1000 1001 0111 1111 1111  v = 0xFFF
 0111  trail: d = 52 - 52 = 0 => nibble 0 + 7
 1110  TagV::Tag
-1011  Tag::ResetToFloatZero  (q = 0.0; pushes 0 into the chain)
+1011  Tag::FloatZero         (q = 0.0; pushes 0 into the chain)
 1111  Tag::End
 ```
 
@@ -245,7 +246,7 @@ or an absolute after a reset — the value chain is not touched.
 1101  Tag::ResetTo
 0000  TagR::ResetToInt32Min   (4 nibbles beat the 20-nibble absolute)
 1110  TagV::Tag
-1100  Tag::ResetToIntZero     (delta would cost 14 nibbles, the token is 2)
+1100  Tag::IntZero            (delta would cost 14 nibbles, the token is 2)
 1111  Tag::End
 ```
 

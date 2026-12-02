@@ -290,13 +290,13 @@ bool Reader::nextTag(Value& value) {
         value.m_variant = Value::Variant::Bool;
         value.m_union.boolean = true;
         return true;
-    case Tag::ResetToFloatZero:
+    case Tag::FloatZero:
         m_prev2Float = m_prevFloat;
         m_prevFloat = 0.0;
         value.m_variant = Value::Variant::Float;
         value.m_union.f64 = 0.0;
         return true;
-    case Tag::ResetToIntZero:
+    case Tag::IntZero:
         prev2Int = prevInt;
         prevInt = {};
         value.m_variant = Value::Variant::UInt;
@@ -360,10 +360,14 @@ bool Reader::nextTag(Value& value) {
     case Tag::ResetToValue:
         m_reset = true;
         return nextTagV(value);
-    case Tag::Reserved_0:
-        assert(false);
-        m_nibbleIdx = m_size_B * 2;
-        return false;
+    case Tag::Version: {
+        if (m_nibbleIdx / 2 >= m_size_B) {
+            m_nibbleIdx = m_size_B * 2;
+            return false;
+        }
+        nibble(); // not implemented
+        return nextTag(value);
+    }
     case Tag::End:
         return false;
     default:
@@ -856,7 +860,11 @@ float Writer::tolerance_prc() const {
     return float(tolerance * 100.0);
 }
 
-void Writer::array(const std::function<void(Array)>& handler) {
+void Writer::array(const std::function<void(Array)>& handler, int8_t version) {
+    if (0 <= version and version <= 0xF) {
+        nibble(uint8_t(Tag::Version));
+        nibble(uint8_t(version));
+    }
     nibble(uint8_t(Tag::Array));
     if (handler) {
         handler(Array(this));
@@ -867,7 +875,11 @@ void Writer::array(const std::function<void(Array)>& handler) {
     }
 }
 
-void Writer::map(const std::function<void(Map)>& handler) {
+void Writer::map(const std::function<void(Map)>& handler, int8_t version) {
+    if (0 <= version and version <= 0xF) {
+        nibble(uint8_t(Tag::Version));
+        nibble(uint8_t(version));
+    }
     nibble(uint8_t(Tag::Map));
     if (handler) {
         handler(Map(this));
@@ -954,7 +966,7 @@ void Writer::valueInt(uint64_t magnitude, bool negative, Int65& prev, Int65& pre
     if (magnitude == 0) {
         if (2 < chosenNibbles) {
             nibble(uint8_t(TagV::Tag));
-            nibble(uint8_t(Tag::ResetToIntZero));
+            nibble(uint8_t(Tag::IntZero));
             prev2 = prev;
             prev = {};
             return;
@@ -1119,7 +1131,7 @@ void Writer::value(double number) {
     }
     if (bit_cast<uint64_t>(q) == 0) {
         nibble(uint8_t(TagV::Tag));
-        nibble(uint8_t(Tag::ResetToFloatZero));
+        nibble(uint8_t(Tag::FloatZero));
         m_prev2Float = m_prevFloat;
         m_prevFloat = 0.0;
         return;

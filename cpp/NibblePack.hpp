@@ -44,11 +44,11 @@ enum class Tag : uint8_t {
     NaN,
     pInf,
     mInf,
-    ResetToValue,     // absolute value follows; resets the chain
-    ResetToFloatZero, // +0.0 into the float chain
-    ResetToIntZero,   // 0 into the int chain
-    ResetTo,          // a TagR nibble follows: resets to an extreme constant
-    Reserved_0,
+    ResetToValue,   // absolute value follows; resets the chain
+    FloatZero,      // +0.0 into the float chain
+    IntZero,        // 0 into the int chain
+    ResetTo,        // a TagR nibble follows: resets to an extreme constant
+    Version,        // optional version's nibble
     End,
 };
 static_assert(uint32_t(Tag::End) == 0xF, "");
@@ -418,8 +418,8 @@ public:
     float tolerance_prc() const;
     void reset();
 
-    void array(const std::function<void(Array)>& handler);
-    void map(const std::function<void(Map)>& handler);
+    void array(const std::function<void(Array)>& handler, int8_t version = -1);
+    void map(const std::function<void(Map)>& handler, int8_t version = -1);
 
 # if defined(NIBBLE_PACK_STATISTICS)
     std::array<uint32_t, 9> idist; // 3, 5, 7, 10, 17, 27, 38, 49, 64 bits
