@@ -67,17 +67,17 @@ enum class TagV : uint8_t {
     Int_p1,   // 0xxx
     Int_p2,   // 0xxx
     Int_p3,   // 0xxx
-    Int_m4,   // 0xxx
     Int_m3,   // 0xxx
     Int_m2,   // 0xxx
     Int_m1,   // 0xxx
+    Tag,      // 0111
     VarIntP0, // 10sx
     VarIntP1, // 10sx
     VarIntM0, // 10sx
     VarIntM1, // 10sx
-    VarFloat0,// 110z: z=0 exact hit (XOR = 0)
-    VarFloat1,// 110z: z=1 XOR != 0: mantissa & zeros: 4-bit −7..+7 or 1111 + 8-bit absolute
-    Tag,      // 1110
+    VarFloat0,// 110x
+    VarFloat1,// 110x
+    FloatXOR0,// 1110
     End,      // 1111
 };
 static_assert(uint32_t(TagV::End) == 0xF, "");
@@ -413,7 +413,6 @@ private:
 class Writer {
 public:
     std::vector<uint8_t> buffer;
-    double tolerance = 0.0001; // 0..1
     void tolerance_prc(float prc);
     float tolerance_prc() const;
     void reset();
@@ -438,22 +437,21 @@ private:
     //void value(uint32_t number);
     void value(int64_t number);
     void value(uint64_t number);
-    //void value(float number);
+    void value(float number);
     void value(double number);
     void value(std::string_view string);
 
-    // Tolerance of the value quantization (fraction of the value, 0 = lossless).
     void value_bool(const bool boolean);
 
     enum class VarInt : uint8_t {
         //  0 .. 3
         p0, p1, p2, p3,
-        // -4 .. -1
-        m4, m3, m2, m1,
+        // -3 .. -1
+        m3, m2, m1,
         //  4 .. 19
         p4_19,
-        // -20 .. -5
-        m20_5,
+        // -19 .. -4
+        m19_4,
         // ±int  +2  7 bits 1.5 B   10±x 1xxx 0xxx
         pInt7,
         mInt7,
@@ -482,9 +480,13 @@ private:
     void valueInt(uint64_t magnitude, bool negative, Int65& prev, Int65& prev2);
     void writeInt(VarInt variant, bool negative, uint64_t bits);
 
+    static int32_t floatGridShift(float tolerance_prc);
+    void writeFloat(double q);
+
     double m_prevFloat = 0.0;
     double m_prev2Float = 0.0;
     uint32_t m_prevTrailZeros = 0;
+    int32_t m_floatGridShift = floatGridShift(0.01f);
     Int65 m_prevInt;
     Int65 m_prev2Int;
     Int65 m_prevSize;

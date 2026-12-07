@@ -11,14 +11,14 @@ using Niblp::fp_t;
 
 namespace c { namespace {
 
-constexpr int32_t int3min = -4;
+constexpr int32_t int3min = -3;
 constexpr int32_t int3max = 3;
 constexpr int32_t int3nom = -int3min;
 constexpr int32_t int3nop = int3max + 1;
-static_assert(int3nom + int3nop == 1 << 3, "");
+static_assert(int3nom + int3nop <= 1 << 3, "");
 constexpr int32_t int5sum = int3nom + int3nop + (1 << 5);
 constexpr int32_t int5min = -(int5sum / 2);
-constexpr int32_t int5max = (int5sum / 2) - 1;
+constexpr int32_t int5max = (int5sum / 2);
 constexpr int32_t int5fom = int3min - 1;
 constexpr int32_t int5fop = int3max + 1;
 constexpr int32_t int5nom = -int5min + int5fom + 1;
@@ -425,7 +425,7 @@ bool Reader::nextTagV(Value& value) {
             m_reset = false;
             switch (tagv) {
             case TagV::Int_p0: case TagV::Int_p1: case TagV::Int_p2: case TagV::Int_p3:
-            case TagV::Int_m4: case TagV::Int_m3: case TagV::Int_m2: case TagV::Int_m1:
+            case TagV::Int_m3: case TagV::Int_m2: case TagV::Int_m1:
             case TagV::VarIntP0: case TagV::VarIntP1: case TagV::VarIntM0: case TagV::VarIntM1:
                 prevInt = {};
                 prev2Int = {};
@@ -449,7 +449,6 @@ bool Reader::nextTagV(Value& value) {
         case TagV::Int_p1:  add(1); set(); return true;
         case TagV::Int_p2:  add(2); set(); return true;
         case TagV::Int_p3:  add(3); set(); return true;
-        case TagV::Int_m4:  sub(4); set(); return true;
         case TagV::Int_m3:  sub(3); set(); return true;
         case TagV::Int_m2:  sub(2); set(); return true;
         case TagV::Int_m1:  sub(1); set(); return true;
@@ -557,7 +556,7 @@ bool Reader::nextTagV(Value& value) {
                 }
             }
             break;
-        case TagV::VarFloat0: {
+        case TagV::FloatXOR0: {
             const double P = 2.0 * m_prevFloat - m_prev2Float;
             m_prev2Float = m_prevFloat;
             m_prevFloat = P;
@@ -565,9 +564,9 @@ bool Reader::nextTagV(Value& value) {
             value.m_union.f64 = m_prevFloat;
             return true;
         }
+        case TagV::VarFloat0:
         case TagV::VarFloat1: {
-            uint64_t bits = 0;
-            uint8_t count3b = 0;
+            bits = uint8_t(tagv) & 0x1;
             while (m_nibbleIdx / 2 < m_size_B) {
                 const uint8_t nbl = nibble();
                 if ((nbl & 0x8) != 0) {
@@ -590,7 +589,6 @@ bool Reader::nextTagV(Value& value) {
                     case 7: count4b = 5; break;
                     case 8: count4b = 7; break;
                     case 9: count4b = 9; break;
-                    case 10: count4b = 9; break;
                     default:
                         assert(false);
                         m_nibbleIdx = m_size_B * 2;
@@ -604,7 +602,11 @@ bool Reader::nextTagV(Value& value) {
                         bits <<= 4;
                         bits |= nibble();
                     }
-                    uint32_t trail = 0; {
+                    uint32_t trail = 0;
+                    if (count3b == 9) {
+                        trail = uint32_t(countr_zero(bits));
+                    }
+                    else {
                         if (m_size_B <= m_nibbleIdx / 2) {
                             m_nibbleIdx = m_size_B * 2;
                             return false;
@@ -626,10 +628,10 @@ bool Reader::nextTagV(Value& value) {
                         else {
                             trail = m_prevTrailZeros + uint32_t(t) - 7;
                         }
+                        bits <<= trail;
                     }
-                    const uint64_t x = bits << trail;
                     const double P = 2.0 * m_prevFloat - m_prev2Float;
-                    const double y = bit_cast<double>(bit_cast<uint64_t>(P) ^ x);
+                    const double y = bit_cast<double>(bit_cast<uint64_t>(P) ^ bits);
                     m_prev2Float = m_prevFloat;
                     m_prevFloat = y;
                     m_prevTrailZeros = trail;
@@ -821,7 +823,7 @@ MapValue& Map::key(std::string_view string) {
 MapValue& Map::key(const void* data, uint32_t size_B) {
     m_writer->nibble(uint8_t(TagV::Tag));
     m_writer->nibble(uint8_t(Tag::Bytes));
-    m_writer->value(uint64_t(size_B));
+    m_writer->valueInt(size_B, false, m_writer->m_prevSize, m_writer->m_prev2Size);
     m_writer->allign();
     m_writer->write_raw(data, size_B);
     return m_mapValue;
@@ -854,10 +856,14 @@ void Writer::reset() {
 }
 
 void Writer::tolerance_prc(float prc) {
-    tolerance = double(prc) * 0.01;
+    m_floatGridShift = floatGridShift(prc);
 }
 float Writer::tolerance_prc() const {
-    return float(tolerance * 100.0);
+    if (m_floatGridShift <= 0) {
+        return 0.0f; // lossless
+    }
+    const int32_t k = 53 - m_floatGridShift;
+    return float(bit_cast<double>(uint64_t(1023 - k) << 52) * 100.0);
 }
 
 void Writer::array(const std::function<void(Array)>& handler, int8_t version) {
@@ -1013,7 +1019,7 @@ void Writer::valueInt(uint64_t magnitude, bool negative, Int65& prev, Int65& pre
 # if defined(NIBBLE_PACK_STATISTICS)
     const size_t raw = size_t(variant);
     ++idist[raw < size_t(VarInt::p4_19) ? 0
-        : raw <= size_t(VarInt::m20_5) ? 1
+        : raw <= size_t(VarInt::m19_4) ? 1
         : (raw - size_t(VarInt::pInt7)) / 2 + 2];
 # endif
     // After a delta, the chain shifts by one (p2 becomes the old p1).
@@ -1033,7 +1039,6 @@ void Writer::writeInt(VarInt variant, bool negative, uint64_t bits) {
     case VarInt::p1:      nibble(uint8_t(TagV::Int_p1)); return;
     case VarInt::p2:      nibble(uint8_t(TagV::Int_p2)); return;
     case VarInt::p3:      nibble(uint8_t(TagV::Int_p3)); return;
-    case VarInt::m4:      nibble(uint8_t(TagV::Int_m4)); return;
     case VarInt::m3:      nibble(uint8_t(TagV::Int_m3)); return;
     case VarInt::m2:      nibble(uint8_t(TagV::Int_m2)); return;
     case VarInt::m1:      nibble(uint8_t(TagV::Int_m1)); return;
@@ -1044,7 +1049,7 @@ void Writer::writeInt(VarInt variant, bool negative, uint64_t bits) {
         nibble(b & 0x7);
         return;
     }
-    case VarInt::m20_5: {
+    case VarInt::m19_4: {
         assert(uint64_t(-c::int5fom) <= bits and bits <= uint64_t(-c::int5min));
         const uint8_t b = uint8_t(c::int5nop + c::int5fom + bits);
         nibble(uint8_t(TagV::VarIntP0) | ((b >> 3) & 0x3));
@@ -1079,8 +1084,57 @@ void Writer::writeInt(VarInt variant, bool negative, uint64_t bits) {
         nibble(uint8_t((bits >> shift) & 0xF));
     }
 }
-//void Writer::value(float number) {
-//}
+void Writer::value(float number) {
+    if (std::isnan(number)) {
+        nibble(uint8_t(TagV::Tag));
+        nibble(uint8_t(Tag::NaN));
+        return;
+    }
+    if (std::isinf(number)) {
+        nibble(uint8_t(TagV::Tag));
+        nibble(uint8_t(number > 0.0f ? Tag::pInf : Tag::mInf));
+        return;
+    }
+    // The wire has one float representation (§6): a finite float rides the
+    // double chain, and a widened float32 has >= 29 trailing zero bits - the
+    // grid finer than the mantissa (shift <= 28) makes rounding an identity,
+    // a coarser grid aligns with the float32 raw bits.
+    const int32_t shift = m_floatGridShift;
+    float q = number;
+    if (shift > 28) {
+        const int32_t shift32 = shift - 29; // 1..23 on the float32 mantissa
+        const uint32_t bits = bit_cast<uint32_t>(q);
+        if (shift32 > 0 && ((bits >> 23) & 0xFF) != 0) {
+            const uint32_t half = uint32_t(1) << (shift32 - 1);
+            const uint32_t rounded = ((bits + half) >> shift32) << shift32;
+            if (((rounded >> 23) & 0xFF) != 0xFF) {
+                q = bit_cast<float>(rounded);
+            }
+            else {
+                // the grid point above FLT_MAX: keep the finite double -
+                // as_float32() reads inf either way, the drift bound and the
+                // wire bytes need the double form
+                writeFloat(bit_cast<double>(
+                    ((bit_cast<uint64_t>(double(number))
+                        + (uint64_t(1) << (shift - 1))
+                    ) >> shift) << shift
+                ));
+                return;
+            }
+        }
+        else if (shift32 > 0) {
+            // a subnormal: the field alignment differs, round on the double
+            // grid - the result stays in the float32 range, narrowing exact
+            q = float(bit_cast<double>(
+                ((bit_cast<uint64_t>(double(number))
+                    + (uint64_t(1) << (shift - 1))
+                ) >> shift) << shift
+            ));
+        }
+        // shift32 <= 0 (k = 24): already on the 24-bit grid
+    }
+    writeFloat(double(q));
+}
 void Writer::value(double number) {
     if (std::isnan(number)) {
         nibble(uint8_t(TagV::Tag));
@@ -1095,36 +1149,22 @@ void Writer::value(double number) {
     // Optional rounding to the nearest value of the k-significant-bit
     // grid, with k chosen so the grid guarantees |q - y| <= tolerance*|y|.
     double q = number;
-    if (tolerance > 0.0) {
-        // k = ceil(-log2(tolerance)): the k-significant-bit grid rounds
-        // with a relative error of at most 2^-k <= tolerance; falls out
-        // of the exponent field as k = 1023 - exp (exp = 1023 + ilogb).
-        const uint64_t tb = bit_cast<uint64_t>(tolerance);
-        const int32_t exp = int32_t((tb >> 52) & 0x7FF);
-        int32_t k;
-        if (exp == 0x7FF) {
-            k = (tb >> 63) ? 53 : 1;
-        }
-        else if (tb >> 63) {
-            k = 53;
-        }
-        else {
-            const int32_t n = 1023 - exp; // -ilogb(tolerance)
-            k = n < 1 ? 1 : (n > 52 ? 53 : n);
-        }
-        const uint32_t shift = uint32_t(53 - k);
-        if (shift != 0) {
-            const uint64_t half = uint64_t(1) << (shift - 1);
-            q = bit_cast<double>(((bit_cast<uint64_t>(number) + half) >> shift) << shift);
-        }
+    const int32_t shift = m_floatGridShift;
+    if (shift > 0) {
+        const uint64_t half = uint64_t(1) << (shift - 1);
+        q = bit_cast<double>(((bit_cast<uint64_t>(number) + half) >> shift) << shift);
     }
+    writeFloat(q);
+}
+
+void Writer::writeFloat(double q) {
     const double P = 2.0 * m_prevFloat - m_prev2Float;
     const uint64_t x = bit_cast<uint64_t>(q) ^ bit_cast<uint64_t>(P);
 # if defined(NIBBLE_PACK_STATISTICS)
     ++fdist[x == 0 ? 0 : 1];
 # endif
     if (x == 0) {
-        nibble(uint8_t(TagV::VarFloat0));
+        nibble(uint8_t(TagV::FloatXOR0));
         m_prev2Float = m_prevFloat;
         m_prevFloat = P;
         return;
@@ -1139,30 +1179,32 @@ void Writer::value(double number) {
     const uint32_t lead = uint32_t(countl_zero(x));
     const uint32_t trail = uint32_t(countr_zero(x));
     const uint32_t mlen = 64 - lead - trail;
-    uint8_t count3b = 0;
-    uint8_t count4b = 0;
-    if (mlen <= 27) {
-        if (mlen <= 10) {
-            if (mlen <= 7)   { count3b = 1;  count4b = 1; }
-            else             { count3b = 2;  count4b = 1; }
+    if (mlen >= 54) {
+        nibble(uint8_t(TagV::VarFloat0) | uint8_t((x >> 63) & 0x1));
+        for (uint8_t i = 0; i < 9; ++i) {
+            const uint8_t shift = uint8_t((9 - i - 1) * 3 + 9 * 4);
+            const uint8_t var = i < 8 ? 0x8 : 0x0;
+            nibble(var | uint8_t((x >> shift) & 0x7));
         }
-        else if (mlen <= 20) {
-            if (mlen <= 17)  { count3b = 3;  count4b = 2; }
-            else             { count3b = 4;  count4b = 2; }
+        for (uint8_t i = 0; i < 9; ++i) {
+            const uint8_t shift = uint8_t((9 - i - 1) * 4);
+            nibble(uint8_t((x >> shift) & 0xF));
         }
-        else                 { count3b = 5;  count4b = 3; }
+        m_prev2Float = m_prevFloat;
+        m_prevFloat = q;
+        m_prevTrailZeros = trail;
+        return;
     }
-    else {
-        if (mlen <= 41) {
-            if (mlen <= 34)  { count3b = 6;  count4b = 4; }
-            else             { count3b = 7;  count4b = 5; }
-        }
-        else if (mlen <= 52) { count3b = 8;  count4b = 7; }
-        else if (mlen <= 63) { count3b = 9;  count4b = 9; }
-        else                 { count3b = 10; count4b = 9; }
+    static constexpr uint8_t mlens[8] = { 8, 11, 18, 21, 28, 35, 42, 53 };
+    static constexpr uint8_t count4s[8] = { 1, 1, 2, 2, 3, 4, 5, 7 };
+    uint8_t k = 0;
+    while (mlens[k] < mlen) {
+        ++k;
     }
+    const uint8_t count3b = uint8_t(k + 1);
+    const uint8_t count4b = count4s[k];
     const uint64_t v = x >> trail;
-    nibble(uint8_t(TagV::VarFloat1));
+    nibble(uint8_t(TagV::VarFloat0) | uint8_t((v >> (mlens[k] - 1)) & 0x1));
     for (uint8_t i = 0; i < count3b; ++i) {
         const uint8_t shift = uint8_t((count3b - i - 1) * 3 + count4b * 4);
         const uint8_t var = i < (count3b - 1) ? 0x8 : 0x0;
@@ -1204,17 +1246,29 @@ void Writer::value_bool(const bool boolean) {
     nibble(uint8_t(boolean ? Tag::True : Tag::False));
 }
 
+int32_t Writer::floatGridShift(float tolerance_prc) {
+    // Also catches NaN - a NaN comparison is false
+    if (not (tolerance_prc > 0.0)) {
+        return 0;
+    }
+    // k = ceil(-log2(tolerance_prc * 0.01)) = 1023 - exp, clamped to [1, 53]
+    const uint64_t tb = bit_cast<uint64_t>(double(tolerance_prc) * 0.01);
+    const int32_t n = 1023 - int32_t((tb >> 52) & 0x7FF); // -ilogb(tolerance)
+    const int32_t k = n < 1 ? 1 : (n > 52 ? 53 : n);
+    return int32_t(53 - k);
+}
+
 Writer::VarInt Writer::matchInt(uint64_t magnitude, bool negative) {
     if (negative) {
         assert(magnitude != 0);
-        // -4 .. -1
+        // -3 .. -1
         if (magnitude <= -c::int3min) {
-            static_assert(int32_t(VarInt::m1) - int32_t(VarInt::m4) == 4 - 1, "");
+            static_assert(int32_t(VarInt::m1) - int32_t(VarInt::m3) == 3 - 1, "");
             return VarInt(uint8_t(VarInt::m1) - (uint8_t(magnitude) - 1));
         }
-        // -20 .. -5
+        // -19 .. -4
         if (magnitude <= -c::int5min) {
-            return VarInt::m20_5;
+            return VarInt::m19_4;
         }
     }
     else {
@@ -1263,9 +1317,9 @@ Writer::VarInt Writer::matchInt(uint64_t magnitude, bool negative) {
 uint32_t Writer::nibblesCount(VarInt variant) {
     switch (variant) {
     case VarInt::p0: case VarInt::p1: case VarInt::p2: case VarInt::p3:
-    case VarInt::m4: case VarInt::m3: case VarInt::m2: case VarInt::m1:
+    case VarInt::m3: case VarInt::m2: case VarInt::m1:
         return 1;
-    case VarInt::m20_5: case VarInt::p4_19:
+    case VarInt::m19_4: case VarInt::p4_19:
         return 2;
     case VarInt::pInt7: case VarInt::mInt7:
         return 3;

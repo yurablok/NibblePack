@@ -75,22 +75,22 @@ class TagR:
 
 class TagV:
     """The value nibble (container elements)."""
-    Int_p0 = 0     # 0xxx: delta +0
-    Int_p1 = 1
-    Int_p2 = 2
-    Int_p3 = 3
-    Int_m4 = 4     # delta -4
-    Int_m3 = 5
-    Int_m2 = 6
-    Int_m1 = 7
-    VarIntP0 = 8   # 10sx: positive varint, s = sign, x = the top bit
-    VarIntP1 = 9
-    VarIntM0 = 10  # negative varint
-    VarIntM1 = 11
-    VarFloat0 = 12 # 1100: exact hit (XOR == 0)
-    VarFloat1 = 13 # 1101: XOR != 0, mantissa + trailing zeros
-    Tag = 14       # 1110: a nested Tag nibble follows
-    End = 15       # 1111: end of container
+    Int_p0 = 0     # 0xxx
+    Int_p1 = 1     # 0xxx
+    Int_p2 = 2     # 0xxx
+    Int_p3 = 3     # 0xxx
+    Int_m3 = 4     # 0xxx
+    Int_m2 = 5     # 0xxx
+    Int_m1 = 6     # 0xxx
+    Tag = 7        # 0111
+    VarIntP0 = 8   # 10sx
+    VarIntP1 = 9   # 10sx
+    VarIntM0 = 10  # 10sx
+    VarIntM1 = 11  # 10sx
+    VarFloat0 = 12 # 110x
+    VarFloat1 = 13 # 110x
+    FloatXOR0 = 14 # 1110
+    End = 15       # 1111
 
 
 class VarInt:
@@ -100,15 +100,14 @@ class VarInt:
     p1 = 1
     p2 = 2
     p3 = 3
-    # -4 .. -1
-    m4 = 4
-    m3 = 5
-    m2 = 6
-    m1 = 7
+    # -3 .. -1
+    m3 = 4
+    m2 = 5
+    m1 = 6
     #  4 .. 19
-    p4_19 = 8
-    # -20 .. -5
-    m20_5 = 9
+    p4_19 = 7
+    # -19 .. -4
+    m19_4 = 8
     # ±int  +2  7 bits 1.5 B   10±x 1xxx 0xxx
     pInt7 = 10
     mInt7 = 11
@@ -132,18 +131,20 @@ class VarInt:
     mInt64 = 23
 
 
-# The int3 window [-4..+3] and the int5 window [-20..+19].
-_INT3_MIN = -4
+# The int3 window [-3..+3] and the int5 windows [+4..+19] / [-19..-4].
+_INT3_MIN = -3
 _INT3_MAX = 3
-_INT3_NOM = -_INT3_MIN          # 4 negative codes
+_INT3_NOM = -_INT3_MIN          # 3 negative codes
 _INT3_NOP = _INT3_MAX + 1       # 4 positive codes
+#assert _INT3_NOM + _INT3_NOP <= 1 << 3
 _INT5_SUM = _INT3_NOM + _INT3_NOP + (1 << 5)
-_INT5_MIN = -(_INT5_SUM // 2)   # -20
-_INT5_MAX = (_INT5_SUM // 2) - 1  # 19
-_INT5_FOM = _INT3_MIN - 1       # first offset minus: -5
-_INT5_FOP = _INT3_MAX + 1       # first offset plus: 4
-_INT5_NOM = -_INT5_MIN + _INT5_FOM + 1  # 16: the nominal split of the 5-bit code
-_INT5_NOP = _INT5_MAX - _INT5_FOP + 1   # 16
+_INT5_MIN = -(_INT5_SUM // 2)   # -19
+_INT5_MAX = _INT5_SUM // 2      # 19
+_INT5_FOM = _INT3_MIN - 1       # first of minus: -4
+_INT5_FOP = _INT3_MAX + 1       # first of plus: 4
+_INT5_NOM = -_INT5_MIN + _INT5_FOM + 1   # 16 negative codes
+_INT5_NOP = _INT5_MAX - _INT5_FOP + 1    # 16 positive codes
+#assert _INT5_NOM + _INT5_NOP == 1 << 5
 
 
 class Int65:
@@ -207,6 +208,21 @@ def _bits_of(x):
 
 def _bits_to_float(bits):
     return struct.unpack("<d", struct.pack("<Q", bits & UINT64_MAX))[0]
+
+
+def _float_grid_shift(tolerance_prc):
+    """k = ceil(-log2(tolerance_prc * 0.01)) clamped to [1, 53], as 53 - k."""
+    tolerance = float(tolerance_prc) * 0.01
+    if not tolerance > 0.0:  # also catches NaN - a NaN comparison is false
+        return 0
+    n = 1023 - ((_bits_of(tolerance) >> 52) & 0x7FF)
+    k = 1 if n < 1 else (53 if n > 52 else n)
+    return 53 - k
+
+
+def _f32_of(x):
+    """narrow to the nearest float32, widened back to double (the §6 wire value)."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
 def _countl_zero(x):
@@ -592,7 +608,7 @@ class Reader:
             tagv = self._nibble()
             if self._reset:
                 self._reset = False
-                if tagv <= TagV.VarIntM1:
+                if tagv <= TagV.Int_m1 or TagV.VarIntP0 <= tagv <= TagV.VarIntM1:
                     # an int token: the chain starts cold
                     mutate(Int65(), Int65())
                     chain_cold = True
@@ -602,8 +618,8 @@ class Reader:
                     chain_cold = True
                 else:
                     return self._fail()
-            if tagv <= TagV.Int_m1:                     # int3 window
-                delta = tagv if tagv <= TagV.Int_p3 else tagv - 8
+            if tagv <= TagV.Int_m1:                     # int3 window [-3..+3]
+                delta = tagv if tagv <= TagV.Int_p3 else tagv - 7
                 ok = add(delta) if delta >= 0 else sub(-delta)
                 if not ok:
                     return False
@@ -643,15 +659,15 @@ class Reader:
                     set_value()
                     return True
                 break
-            if tagv == TagV.VarFloat0:
+            if tagv == TagV.FloatXOR0:
                 P = 2.0 * self._prev_float - self._prev2_float
                 self._prev2_float = self._prev_float
                 self._prev_float = P
                 value._variant = _Variant.FLOAT
                 value._f64 = self._prev_float
                 return True
-            if tagv == TagV.VarFloat1:
-                bits = 0
+            if tagv in (TagV.VarFloat0, TagV.VarFloat1):
+                bits = tagv & 0x1
                 count3b = 0
                 while self._nibble_idx // 2 < self._size_B:
                     nbl = self._nibble()
@@ -660,29 +676,32 @@ class Reader:
                     if (nbl & 0x8) != 0:
                         continue
                     count4b = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 4,
-                               7: 5, 8: 7, 9: 9, 10: 9}.get(count3b)
+                               7: 5, 8: 7, 9: 9}.get(count3b)
                     if count4b is None:
                         return self._fail()
                     for _ in range(count4b):
                         if self._size_B <= self._nibble_idx // 2:
                             return self._fail()
                         bits = (bits << 4) | self._nibble()
-                    if self._size_B <= self._nibble_idx // 2:
-                        return self._fail()
-                    t = self._nibble()
-                    if t == 0xF:
-                        if self._size_B <= self._nibble_idx // 2:
-                            return self._fail()
-                        hi = self._nibble()
-                        if self._size_B <= self._nibble_idx // 2:
-                            return self._fail()
-                        lo = self._nibble()
-                        trail = hi * 16 + lo
+                    if count3b == 9:
+                        trail = _countr_zero(bits)
                     else:
-                        trail = self._prev_trail_zeros + t - 7
-                    x = (bits << trail) & UINT64_MAX
+                        if self._size_B <= self._nibble_idx // 2:
+                            return self._fail()
+                        t = self._nibble()
+                        if t == 0xF:
+                            if self._size_B <= self._nibble_idx // 2:
+                                return self._fail()
+                            hi = self._nibble()
+                            if self._size_B <= self._nibble_idx // 2:
+                                return self._fail()
+                            lo = self._nibble()
+                            trail = hi * 16 + lo
+                        else:
+                            trail = self._prev_trail_zeros + t - 7
+                        bits = (bits << trail) & UINT64_MAX
                     P = 2.0 * self._prev_float - self._prev2_float
-                    y = _bits_to_float(_bits_of(P) ^ x)
+                    y = _bits_to_float(_bits_of(P) ^ bits)
                     self._prev2_float = self._prev_float
                     self._prev_float = y
                     self._prev_trail_zeros = trail
@@ -704,8 +723,8 @@ class Array:
     def __init__(self, writer):
         self._writer = writer
 
-    def value(self, v):
-        self._writer.value(v)
+    def value(self, v, f32=False):
+        self._writer.value(v, f32=f32)
         return self
 
     def bytes(self, data, size_B=None):
@@ -738,8 +757,8 @@ class MapValue:
         self._writer = writer
         self._map = map_
 
-    def value(self, v):
-        self._writer.value(v)
+    def value(self, v, f32=False):
+        self._writer.value(v, f32=f32)
         return self._map
 
     def bytes(self, data, size_B=None):
@@ -781,7 +800,8 @@ class Map:
         w = self._writer
         w._nibble(TagV.Tag)
         w._nibble(Tag.Bytes)
-        w.value(len(data) if size_B is None else size_B)
+        w._value_int(len(data) if size_B is None else size_B,
+                     False, w._chain_size)
         w._allign()
         w._write_raw(data if size_B is None else data[:size_B])
         return MapValue(w, self)
@@ -801,7 +821,7 @@ class Writer:
 
     def __init__(self):
         self.buffer = bytearray()
-        self.tolerance = 0.0001  # 0..1
+        self._float_grid_shift = _float_grid_shift(0.01)
         self._prev_float = 0.0
         self._prev2_float = 0.0
         self._prev_trail_zeros = 0
@@ -811,8 +831,11 @@ class Writer:
 
     def tolerance_prc(self, prc=None):
         if prc is None:
-            return float(self.tolerance * 100.0)
-        self.tolerance = float(prc) * 0.01
+            if self._float_grid_shift == 0:
+                return 0.0
+            k = 53 - self._float_grid_shift
+            return _bits_to_float((1023 - k) << 52) * 100.0
+        self._float_grid_shift = _float_grid_shift(prc)
 
     def reset(self):
         self.buffer.clear()
@@ -845,7 +868,9 @@ class Writer:
         if not self._is_high_nibble_empty:
             self._nibble(Tag.End)
 
-    def value(self, v):
+    def value(self, v, f32=False):
+        if f32:
+            v = _f32_of(v) # narrow to float32
         if v is None:
             self._nibble(TagV.Tag)
             self._nibble(Tag.Null)
@@ -911,12 +936,12 @@ class Writer:
 
     def _match_int(self, magnitude, negative):
         if negative:
-            # -4 .. -1
+            # -3 .. -1
             if magnitude <= -_INT3_MIN:
                 return VarInt.m1 - (magnitude - 1)
-            # -20 .. -5
+            # -19 .. -4
             if magnitude <= -_INT5_MIN:
-                return VarInt.m20_5
+                return VarInt.m19_4
         else:
             # 0 .. 3
             if magnitude <= _INT3_MAX:
@@ -943,8 +968,8 @@ class Writer:
 
     _NIBBLES_COUNT = {
         VarInt.p0: 1, VarInt.p1: 1, VarInt.p2: 1, VarInt.p3: 1,
-        VarInt.m4: 1, VarInt.m3: 1, VarInt.m2: 1, VarInt.m1: 1,
-        VarInt.m20_5: 2, VarInt.p4_19: 2,
+        VarInt.m3: 1, VarInt.m2: 1, VarInt.m1: 1,
+        VarInt.m19_4: 2, VarInt.p4_19: 2,
         VarInt.pInt7: 3, VarInt.mInt7: 3,
         VarInt.pInt10: 4, VarInt.mInt10: 4,
         VarInt.pInt17: 6, VarInt.mInt17: 6,
@@ -1043,7 +1068,7 @@ class Writer:
             self._nibble(TagV.VarIntP0 | ((b >> 3) & 0x3))
             self._nibble(b & 0x7)
             return
-        if variant == VarInt.m20_5:
+        if variant == VarInt.m19_4:
             b = _INT5_NOP + _INT5_FOM + bits
             self._nibble(TagV.VarIntP0 | ((b >> 3) & 0x3))
             self._nibble(b & 0x7)
@@ -1069,30 +1094,17 @@ class Writer:
             self._nibble(Tag.pInf if number > 0.0 else Tag.mInf)
             return
         # Optional rounding to the nearest value of the k-significant-bit
-        # grid, with k chosen so the grid guarantees |q - y| <= tolerance*|y|.
+        # grid set by tolerance_prc(): rounds with a relative error of at
+        # most 2^-k <= tolerance; the shift 0 stands for lossless.
         q = number
-        if self.tolerance > 0.0:
-            # k = ceil(-log2(tolerance)): the k-significant-bit grid rounds
-            # with a relative error of at most 2^-k <= tolerance; falls out
-            # of the exponent field as k = 1023 - exp (exp = 1023 + ilogb).
-            tb = _bits_of(self.tolerance)
-            exp = (tb >> 52) & 0x7FF
-            if exp == 0x7FF:
-                k = 53 if (tb >> 63) else 1
-            elif (tb >> 63):
-                k = 53
-            else:
-                n = 1023 - exp  # -ilogb(tolerance)
-                k = 1 if n < 1 else (53 if n > 52 else n)
-            shift = 53 - k
-            if shift != 0:
-                half = 1 << (shift - 1)
-                q = _bits_to_float(
-                    ((_bits_of(number) + half) >> shift) << shift)
+        shift = self._float_grid_shift
+        if shift != 0:
+            half = 1 << (shift - 1)
+            q = _bits_to_float(((_bits_of(number) + half) >> shift) << shift)
         P = 2.0 * self._prev_float - self._prev2_float
         x = _bits_of(q) ^ _bits_of(P)
         if x == 0:
-            self._nibble(TagV.VarFloat0)
+            self._nibble(TagV.FloatXOR0)
             self._prev2_float = self._prev_float
             self._prev_float = P
             return
@@ -1105,24 +1117,27 @@ class Writer:
         lead = _countl_zero(x)
         trail = _countr_zero(x)
         mlen = 64 - lead - trail
-        if mlen <= 27:
-            if mlen <= 10:
-                count3b, count4b = (1, 1) if mlen <= 7 else (2, 1)
-            elif mlen <= 20:
-                count3b, count4b = (3, 2) if mlen <= 17 else (4, 2)
-            else:
-                count3b, count4b = 5, 3
-        else:
-            if mlen <= 41:
-                count3b, count4b = (6, 4) if mlen <= 34 else (7, 5)
-            elif mlen <= 52:
-                count3b, count4b = 8, 7
-            elif mlen <= 63:
-                count3b, count4b = 9, 9
-            else:
-                count3b, count4b = 10, 9
+        if mlen >= 54:
+            self._nibble(TagV.VarFloat0 | ((x >> 63) & 0x1))
+            for i in range(9):
+                shift = (9 - i - 1) * 3 + 9 * 4
+                var = 0x8 if i < 8 else 0x0
+                self._nibble(var | ((x >> shift) & 0x7))
+            for i in range(9):
+                shift = (9 - i - 1) * 4
+                self._nibble((x >> shift) & 0xF)
+            self._prev2_float = self._prev_float
+            self._prev_float = q
+            self._prev_trail_zeros = trail
+            return
+        mlens = (8, 11, 18, 21, 28, 35, 42, 53)
+        count4bs = (1, 1, 2, 2, 3, 4, 5, 7)
+        k = 0
+        while mlens[k] < mlen:
+            k += 1
+        count3b, count4b = k + 1, count4bs[k]
         v = x >> trail
-        self._nibble(TagV.VarFloat1)
+        self._nibble(TagV.VarFloat0 | ((v >> (mlens[k] - 1)) & 0x1))
         for i in range(count3b):
             shift = (count3b - i - 1) * 3 + count4b * 4
             var = 0x8 if i < count3b - 1 else 0x0

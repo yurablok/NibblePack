@@ -25,7 +25,7 @@ Comparison of packing of data with three patterns:
 
 | Float algorithm | Lossy compression | Lossless compression | Decode | Random access | Best for |
 |---|---|---|---|---|---|
-| **NibblePack** | 1.8-7.2x, **per-sample drift budget** | **0.8-4.6x** | **very fast** | chain replay | general time series, streaming |
+| **NibblePack** | 1.9-7.2x, **per-sample drift budget** | **1.1-4.6x** | **very fast** | chain replay | general time series, streaming |
 | Gorilla (2015-08) | - | 1-1.4x<br>(12x on paper's pairs) | **very fast** | chain replay | general time series |
 | Chimp (2022-07) | - | 1-1.8x | **~2x faster decode than Gorilla** | chain replay | general time series |
 | Elf (2023-03) | - | 0.9-1.7x;<br>~2.5x on 2-decimal prices | fast | chain replay | general time series |
@@ -41,8 +41,11 @@ Ratios are corpus-averaged over described patterns, on the same basis (bytes vs 
 Packing of int values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18).  
 Each horizontal step is a 10'000-point packet, and multiplies the amplitude by 10; sin and tri have a 100-point period.
 
-![alt text](docs/float.webp)
-Packing of float values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18), continuous-green is lossy 0.01 % tolerance, dotted-green is lossless.
+![alt text](docs/float32.webp)
+Packing of float32 values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18), continuous-green is lossy 0.01 % tolerance, dotted-green is lossless.
+
+![alt text](docs/float64.webp)
+Packing of float64 values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18), continuous-green is lossy 0.01 % tolerance, dotted-green is lossless.
 
 ## C++ example
 

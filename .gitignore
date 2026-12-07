@@ -5,3 +5,4 @@
 /.clangd
 .DS_Store
 __pycache__
+.~lock.*

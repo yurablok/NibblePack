@@ -69,12 +69,12 @@ like a delta with the value 0 (§5).
 
 ```
 0000  \
-....   small int        int deltas -4..+3 (absolute after a reset)
-0111  /
-10sx  VarInt            int delta (absolute after a reset), s = sign, x = payload
-1100  VarFloat0         float: value == prediction (XOR == 0)
-1101  VarFloat1         float: XOR != 0, mantissa + trailing zeros (§6)
-1110  Tag               a nested Tag nibble follows
+....   small int        int deltas -3..+3 (absolute after a reset)
+0110  /
+0111  Tag               a nested Tag nibble follows
+10sx  VarInt            int delta (absolute after a reset), s = sign, x = payload top bit
+110z  VarFloat          float: XOR != 0, mantissa + trailing zeros (§6)
+1110  FloatXOR0         float: value == prediction (XOR == 0)
 1111  End               end of container
 ```
 
@@ -109,8 +109,8 @@ Any overflow of the Int65 arithmetic forces the absolute encoding. Also, the abs
 
 | delta range                      | class      | pattern                          | nibbles | bytes |
 |----------------------------------|------------|----------------------------------|---------|-------|
-| -4 .. +3                         | int3       | `Int_p0`..`Int_m1` (tag^4)−4     | 1       | 0.5   |
-| +4 .. +19 / -5 .. -20            | int5       | `10xx` `0xxx` (5-bit code)       | 2       | 1     |
+| -3 .. +3                         | int3       | `Int_p0`..`Int_m1` (n < 4 ? n : n−7) | 1   | 0.5   |
+| +4 .. +19 / -4 .. -19            | int5       | `10xx` `0xxx` (5-bit code)       | 2       | 1     |
 | up to ±127                       | int7       | `10sx` `1xxx` `0xxx`             | 3       | 1.5   |
 | up to ±2^10-1                    | int10      | `10sx` `1xxx` `1xxx` `0xxx`      | 4       | 2     |
 | up to ±2^17-1                    | int17      | `10sx` `1xxx`*3 `0xxx` `xxxx`    | 6       | 3     |
@@ -145,16 +145,16 @@ P = 2*p1 - p2
 x = bits(q) XOR bits(P)        ; raw IEEE bits of the quantized value
 ```
 
-- `x == 0` => **VarFloat0** (`1100`): the value equals the prediction; the
+- `x == 0` => **FloatXOR0** (`1110`): the value equals the prediction; the
   chain pushes `P`. No field follows.
 - `q == 0` => `TagV::Tag` + `Tag::FloatZero`: decodes +0.0 and pushes
   zero into the chain (`p2 <- p1`, `p1 <- 0`).
-- otherwise => **VarFloat1** (`1101`):
+- otherwise => **VarFloat** (`110x`):
   - `lead = countl_zero(x)`, `trail = countr_zero(x)`,
     `mlen = 64 - lead - trail` (the meaningful length of the XOR delta);
   - the payload is `v = x >> trail` (the bits above the trailing zeros,
-    leading 1 included) in the int field format (§7), **zero-padded** at the
-    top to the class size;
+    leading 1 included); the 3-bit groups and 4-bit nibbles (§7) the remaining
+    `cap-1` bits, zero-padded at the top to the class size (§6 Classes);
   - then the **trailing-zeros nibble(s)**: `d = trail - prevTrail`; if
     `-7 <= d <= 7` a single nibble `d + 7`; otherwise the escape `1111` plus
     an **absolute 8-bit trail** (`hi`, `lo` nibbles);
@@ -162,18 +162,17 @@ x = bits(q) XOR bits(P)        ; raw IEEE bits of the quantized value
 
 ### Classes
 
-| mlen range | class    | pattern                                       | nibbles | bytes |
-|------------|----------|-----------------------------------------------|---------|-------|
-| up to 7    | float7   | `1101` `0xxx` `xxxx` + trail                  | 4       | 2     |
-| up to 10   | float10  | `1101` `1xxx` `0xxx` `xxxx` + trail           | 5       | 2.5   |
-| up to 17   | float17  | `1101` `1xxx`*2 `0xxx` `xxxx`*2 + trail       | 7       | 3.5   |
-| up to 20   | float20  | `1101` `1xxx`*3 `0xxx` `xxxx`*2 + trail       | 8       | 4     |
-| up to 27   | float27  | `1101` `1xxx`*4 `0xxx` `xxxx`*3 + trail       | 10      | 5     |
-| up to 34   | float34  | `1101` `1xxx`*5 `0xxx` `xxxx`*4 + trail       | 12      | 6     |
-| up to 41   | float41  | `1101` `1xxx`*6 `0xxx` `xxxx`*5 + trail       | 14      | 7     |
-| up to 52   | float52  | `1101` `1xxx`*7 `0xxx` `xxxx`*7 + trail       | 17      | 8.5   |
-| up to 63   | float63  | `1101` `1xxx`*8 `0xxx` `xxxx`*9 + trail       | 20      | 10    |
-| up to 64   | float66  | `1101` `1xxx`*9 `0xxx` `xxxx`*9 + trail       | 21      | 10.5  |
+| mlen range | class    | pattern                                            | nibbles | bytes |
+|------------|----------|----------------------------------------------------|---------|-------|
+| 1..8       | float8   | `110x` `0xxx` `xxxx` + trail                       | 4       | 2     |
+| 9..11      | float11  | `110x` `1xxx` `0xxx` `xxxx` + trail                | 5       | 2.5   |
+| 12..18     | float18  | `110x` `1xxx`*2 `0xxx` `xxxx`*2 + trail            | 7       | 3.5   |
+| 19..21     | float21  | `110x` `1xxx`*3 `0xxx` `xxxx`*2 + trail            | 8       | 4     |
+| 22..28     | float28  | `110x` `1xxx`*4 `0xxx` `xxxx`*3 + trail            | 10      | 5     |
+| 29..35     | float35  | `110x` `1xxx`*5 `0xxx` `xxxx`*4 + trail            | 12      | 6     |
+| 36..42     | float42  | `110x` `1xxx`*6 `0xxx` `xxxx`*5 + trail            | 14      | 7     |
+| 43..53     | float53  | `110x` `1xxx`*7 `0xxx` `xxxx`*7 + trail            | 17      | 8.5   |
+| 54..64     | float64  | `110x` `1xxx`*8 `0xxx` `xxxx`*9 (raw x, no trail)  | 19      | 9.5   |
 
 trail (the count of trailing zeros of the XOR delta):
 - `1111` `xxxx` `xxxx` => the escape + the absolute 8-bit trail (hi, lo)

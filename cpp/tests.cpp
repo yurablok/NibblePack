@@ -317,7 +317,7 @@ void test_NibblePack() {
         writer.value(1).value(-1).value(0);
     });
     assert(writer.buffer.size() == 3);
-    assert(writer.buffer == std::vector<uint8_t>({ 0x11, 0x53, 0xFF }));
+    assert(writer.buffer == std::vector<uint8_t>({ 0x11, 0x43, 0xFF }));
     reader.assign(writer.buffer.data(), writer.buffer.size());
     reader.parse([&](const Niblp::Value& value) {
         assert(value.is_array());
@@ -434,19 +434,19 @@ void test_NibblePack() {
     // tolerance is a percentage of the value, not a fraction of it.
     {
         Niblp::Writer exactWriter;
-        exactWriter.tolerance = 0.0;
+        exactWriter.tolerance_prc(0.0f);
         exactWriter.array([&](Niblp::Array array) {
             array.value(1.1);
         });
 
         Niblp::Writer halfPercentWriter;
-        halfPercentWriter.tolerance = 0.005; // 0.5%
+        halfPercentWriter.tolerance_prc(0.5f); // 0.5%
         halfPercentWriter.array([&](Niblp::Array array) {
             array.value(1.1);
         });
 
         Niblp::Writer onePercentWriter;
-        onePercentWriter.tolerance = 0.01; // 1%
+        onePercentWriter.tolerance_prc(1.0f); // 1%
         onePercentWriter.array([&](Niblp::Array array) {
             array.value(1.1);
         });
@@ -458,10 +458,11 @@ void test_NibblePack() {
         assert(onePercentWriter.buffer.size() <= halfPercentWriter.buffer.size());
         assert(halfPercentWriter.buffer.size() <= exactWriter.buffer.size());
 
-        // The percent accessors agree with the fraction member.
+        // The getter reports the canonical tight bound 2^-k of the grid:
+        // 0.5 % => k = 8 => 0.390625 %, 1 % => k = 7 => 0.78125 %.
         assert(exactWriter.tolerance_prc() == 0.0f);
-        assert(halfPercentWriter.tolerance_prc() == 0.5f);
-        assert(onePercentWriter.tolerance_prc() == 1.0f);
+        assert(halfPercentWriter.tolerance_prc() == 0.390625f);
+        assert(onePercentWriter.tolerance_prc() == 0.78125f);
 
         // The decoded value stays within 1% of the original.
         Niblp::Reader percentReader;
@@ -561,7 +562,7 @@ void test_NibblePack() {
                 }
             });
         });
-        assert(maxDrift <= writer.tolerance * peak * (1.0 + 1e-9));
+        assert(maxDrift <= writer.tolerance_prc() * 0.01 * peak * (1.0 + 1e-9));
     }
 
     // Extreme integers: a downward jump that makes the absolute cheaper
@@ -933,6 +934,160 @@ void compare() {
         wnblp.reset();
         wnblp.array([&](Niblp::Array writer) {
             for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float x = float(x_ms % period_ms) / float(period_ms);
+                const float y = float(getSin(x) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[0][p] = uint32_t(wnblp.buffer.size());
+        float dev = 0.0;
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float x = float(idx % period_ms) / float(period_ms);
+                const float y = float(getSin(x) * amplitude * 2.0 - amplitude);
+                const float d = std::abs(item.as_float32() - y);
+                if (d > dev) {
+                    dev = d;
+                }
+            });
+        });
+        dev /= amplitude; // relative to the full scale, comparable to tolerance
+        deviation[0][p] = dev;
+        std::cout << "NibblePack: " << duration_ms << " points of float32 sin with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
+//#     if not defined (_NDEBUG)
+//        for (uint32_t count : wnblp.fdist) {
+//            std::cout << "  " << count;
+//        }
+//        std::cout << std::endl;
+//#     endif
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float x = float(x_ms % period_ms) / float(period_ms);
+                const float y = float(getTri(x) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[1][p] = uint32_t(wnblp.buffer.size());
+        float dev = 0.0;
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float x = float(idx % period_ms) / float(period_ms);
+                const float y = float(getTri(x) * amplitude * 2.0 - amplitude);
+                const float d = std::abs(item.as_float32() - y);
+                if (d > dev) {
+                    dev = d;
+                }
+            });
+        });
+        dev /= amplitude; // relative to the full scale, comparable to tolerance
+        deviation[1][p] = dev;
+        std::cout << "NibblePack: " << duration_ms << " points of float32 tri with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
+//#     if not defined (_NDEBUG)
+//        for (uint32_t count : wnblp.fdist) {
+//            std::cout << "  " << count;
+//        }
+//        std::cout << std::endl;
+//#     endif
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float y = float(getRand(x_ms) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[2][p] = uint32_t(wnblp.buffer.size());
+        float dev = 0.0f;
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float y = float(getRand(idx) * amplitude * 2.0 - amplitude);
+                const float d = std::abs(item.as_float32() - y);
+                if (d > dev) {
+                    dev = d;
+                }
+            });
+        });
+        dev /= amplitude; // relative to the full scale, comparable to tolerance
+        deviation[2][p] = dev;
+        std::cout << "NibblePack: " << duration_ms << " points of float32 rand with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
+//#     if not defined (_NDEBUG)
+//        for (uint32_t count : wnblp.fdist) {
+//            std::cout << "  " << count;
+//        }
+//        std::cout << std::endl;
+//#     endif
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wmsgp.clear();
+        wmsgp.array(duration_ms, [&]() {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float x = float(x_ms % period_ms) / float(period_ms);
+                const float y = getTri(x) * float(amplitude) * 2.0f - float(amplitude);
+                wmsgp.value(y);
+            }
+        });
+        stat[3][p] = uint32_t(wmsgp.buffer.size());
+        std::cout << "MessagePack: " << duration_ms << " points of float32 tri with amplitude "
+            << amplitude << " => " << wmsgp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    csv << "\n";
+    csv << "float32 10 Hz at 1000 Hz 10 s\n";
+    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand, MessagePack f32\n";
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        csv << amplitude;
+        for (uint32_t i = 0; i < 4; ++i) {
+            csv << ", " << stat[i][p];
+        }
+        csv << "\n";
+        amplitude *= 10.0;
+    }
+
+    csv << "\n";
+    csv << "float32 max deviation relative to amplitude (|decoded - original| / amplitude)\n";
+    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand\n";
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        csv << amplitude;
+        for (const auto& d : deviation) {
+            csv << ", " << d[p];
+        }
+        csv << "\n";
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
                 const double x = double(x_ms % period_ms) / double(period_ms);
                 const double y = getSin(x) * amplitude * 2.0 - amplitude;
                 writer.value(y);
@@ -955,7 +1110,7 @@ void compare() {
         });
         dev /= amplitude; // relative to the full scale, comparable to tolerance
         deviation[0][p] = float(dev);
-        std::cout << "NibblePack: " << duration_ms << " points of float sin with amplitude "
+        std::cout << "NibblePack: " << duration_ms << " points of float64 sin with amplitude "
             << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
 //#     if not defined (_NDEBUG)
 //        for (uint32_t count : wnblp.fdist) {
@@ -993,7 +1148,7 @@ void compare() {
         });
         dev /= amplitude; // relative to the full scale, comparable to tolerance
         deviation[1][p] = float(dev);
-        std::cout << "NibblePack: " << duration_ms << " points of float tri with amplitude "
+        std::cout << "NibblePack: " << duration_ms << " points of float64 tri with amplitude "
             << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
 //#     if not defined (_NDEBUG)
 //        for (uint32_t count : wnblp.fdist) {
@@ -1029,7 +1184,7 @@ void compare() {
         });
         dev /= amplitude; // relative to the full scale, comparable to tolerance
         deviation[2][p] = float(dev);
-        std::cout << "NibblePack: " << duration_ms << " points of float rand with amplitude "
+        std::cout << "NibblePack: " << duration_ms << " points of float64 rand with amplitude "
             << amplitude << " => " << wnblp.buffer.size() << " bytes, max dev " << dev << std::endl;
 //#     if not defined (_NDEBUG)
 //        for (uint32_t count : wnblp.fdist) {
@@ -1045,69 +1200,218 @@ void compare() {
         wmsgp.clear();
         wmsgp.array(duration_ms, [&]() {
             for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
-                const float x = float(x_ms % period_ms) / float(period_ms);
-                const float y = getSin(x) * float(amplitude) * 2.0f - float(amplitude);
-                wmsgp.value(y);
-            }
-        });
-        stat[3][p] = uint32_t(wmsgp.buffer.size());
-        std::cout << "MessagePack: " << duration_ms << " points of float sin with amplitude "
-            << amplitude << " => " << wmsgp.buffer.size() << " bytes" << std::endl;
-        amplitude *= 10.0;
-    }
-
-    amplitude = 1.0;
-    for (uint32_t p = 0; p < steps; ++p) {
-        wmsgp.clear();
-        wmsgp.array(duration_ms, [&]() {
-            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
                 const double x = double(x_ms % period_ms) / double(period_ms);
                 const double y = getTri(x) * amplitude * 2.0 - amplitude;
                 wmsgp.value(y);
             }
         });
-        stat[4][p] = uint32_t(wmsgp.buffer.size());
-        std::cout << "MessagePack: " << duration_ms << " points of float tri with amplitude "
-            << amplitude << " => " << wmsgp.buffer.size() << " bytes" << std::endl;
-        amplitude *= 10.0;
-    }
-
-    amplitude = 1.0;
-    for (uint32_t p = 0; p < steps; ++p) {
-        wmsgp.clear();
-        wmsgp.array(duration_ms, [&]() {
-            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
-                const double y = getRand(x_ms) * amplitude * 2.0 - amplitude;
-                wmsgp.value(y);
-            }
-        });
-        stat[5][p] = uint32_t(wmsgp.buffer.size());
-        std::cout << "MessagePack: " << duration_ms << " points of float rand with amplitude "
+        stat[3][p] = uint32_t(wmsgp.buffer.size());
+        std::cout << "MessagePack: " << duration_ms << " points of float64 tri with amplitude "
             << amplitude << " => " << wmsgp.buffer.size() << " bytes" << std::endl;
         amplitude *= 10.0;
     }
 
     csv << "\n";
-    csv << "float 10 Hz at 1000 Hz 10 s\n";
-    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand, MessagePack f32, MessagePack f64, MessagePack rand\n";
+    csv << "float64 10 Hz at 1000 Hz 10 s\n";
+    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand, MessagePack f64\n";
     amplitude = 1.0;
     for (uint32_t p = 0; p < steps; ++p) {
         csv << amplitude;
-        for (const auto& s : stat) {
-            csv << ", " << s[p];
+        for (uint32_t i = 0; i < 4; ++i) {
+            csv << ", " << stat[i][p];
         }
         csv << "\n";
         amplitude *= 10.0;
     }
 
     csv << "\n";
-    csv << "float max deviation relative to amplitude (|decoded - original| / amplitude)\n";
+    csv << "float64 max deviation relative to amplitude (|decoded - original| / amplitude)\n";
     csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand\n";
     amplitude = 1.0;
     for (uint32_t p = 0; p < steps; ++p) {
         csv << amplitude;
         for (const auto& d : deviation) {
             csv << ", " << d[p];
+        }
+        csv << "\n";
+        amplitude *= 10.0;
+    }
+
+    wnblp.tolerance_prc(0.0f);
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float x = float(x_ms % period_ms) / float(period_ms);
+                const float y = float(getSin(x) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[0][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float x = float(idx % period_ms) / float(period_ms);
+                const float y = float(getSin(x) * amplitude * 2.0 - amplitude);
+                assert(item.as_float32() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float32 lossless sin with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float x = float(x_ms % period_ms) / float(period_ms);
+                const float y = float(getTri(x) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[1][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float x = float(idx % period_ms) / float(period_ms);
+                const float y = float(getTri(x) * amplitude * 2.0 - amplitude);
+                assert(item.as_float32() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float32 lossless tri with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const float y = float(getRand(x_ms) * amplitude * 2.0 - amplitude);
+                writer.value(y);
+            }
+        });
+        stat[2][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const float y = float(getRand(idx) * amplitude * 2.0 - amplitude);
+                assert(item.as_float32() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float32 lossless rand with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    csv << "\n";
+    csv << "float32 lossless 10 Hz at 1000 Hz 10 s\n";
+    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand\n";
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        csv << amplitude;
+        for (uint32_t i = 0; i < 3; ++i) {
+            csv << ", " << stat[i][p];
+        }
+        csv << "\n";
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const double x = double(x_ms % period_ms) / double(period_ms);
+                const double y = getSin(x) * amplitude * 2.0 - amplitude;
+                writer.value(y);
+            }
+        });
+        stat[0][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const double x = double(idx % period_ms) / double(period_ms);
+                const double y = getSin(x) * amplitude * 2.0 - amplitude;
+                assert(item.as_float64() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float64 lossless sin with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const double x = double(x_ms % period_ms) / double(period_ms);
+                const double y = getTri(x) * amplitude * 2.0 - amplitude;
+                writer.value(y);
+            }
+        });
+        stat[1][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const double x = double(idx % period_ms) / double(period_ms);
+                const double y = getTri(x) * amplitude * 2.0 - amplitude;
+                assert(item.as_float64() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float64 lossless tri with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        wnblp.reset();
+        wnblp.array([&](Niblp::Array writer) {
+            for (int32_t x_ms = 0; x_ms < duration_ms; ++x_ms) {
+                const double y = getRand(x_ms) * amplitude * 2.0 - amplitude;
+                writer.value(y);
+            }
+        });
+        stat[2][p] = uint32_t(wnblp.buffer.size());
+        reader.assign(wnblp.buffer.data(), wnblp.buffer.size());
+        reader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(item.is_float());
+                const double y = getRand(idx) * amplitude * 2.0 - amplitude;
+                assert(item.as_float64() == y);
+            });
+        });
+        std::cout << "NibblePack: " << duration_ms << " points of float64 lossless rand with amplitude "
+            << amplitude << " => " << wnblp.buffer.size() << " bytes" << std::endl;
+        amplitude *= 10.0;
+    }
+
+    csv << "\n";
+    csv << "float64 lossless 10 Hz at 1000 Hz 10 s\n";
+    csv << "amplitude, NibblePack sin, NibblePack tri, NibblePack rand\n";
+    amplitude = 1.0;
+    for (uint32_t p = 0; p < steps; ++p) {
+        csv << amplitude;
+        for (uint32_t i = 0; i < 3; ++i) {
+            csv << ", " << stat[i][p];
         }
         csv << "\n";
         amplitude *= 10.0;
