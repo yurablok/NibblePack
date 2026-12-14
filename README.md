@@ -12,9 +12,13 @@ The wire format is specified in [specification.md](docs/specification.md).
 - Second-order delta encoding (delta-of-delta) for ints and floats (useful for time-series), with automatic fall-back to absolute values, when it is cheaper.
 - Optional rounding for floats, which significantly compacts float-data when precision is excessive (default tolerance is 0.01 %, can be set at any time).  
   The per-sample guarantee: `|decoded - original| <= tolerance * |original|`.
-- Gorilla-like packing for floats:
-  - float => delta-of-delta => optional tolerance => XOR with previous => variable-length bits
-  - variable-length bits => XOR with previous => delta-of-delta => float
+- Two float prediction modes, chosen per value by the smaller record:
+  - Gorilla-like XOR (`FloatXOR` / `FloatXOR0`):
+    - float => delta-of-delta => optional tolerance => XOR with previous => variable-length bits
+    - variable-length bits => XOR with previous => delta-of-delta => float
+  - Grid-step residual (`FloatSteps`):
+    - float => delta-of-delta => opt. tolerance => snap to previous step => signed steps => var. bits
+    - var. bits => signed steps => snap to previous step => delta-of-delta => float
 
 ## Measurements
 
@@ -25,7 +29,7 @@ Comparison of packing of data with three patterns:
 
 | Float algorithm | Lossy compression | Lossless compression | Decode | Random access | Best for |
 |---|---|---|---|---|---|
-| **NibblePack** | 1.9-7.2x, **per-sample drift budget** | **1.1-4.6x** | **very fast** | chain replay | general time series, streaming |
+| **NibblePack** | 2.1-8.0x, **per-sample drift budget** | **0.9-6.6x** | **very fast** | chain replay | general time series, streaming |
 | Gorilla (2015-08) | - | 1-1.4x<br>(12x on paper's pairs) | **very fast** | chain replay | general time series |
 | Chimp (2022-07) | - | 1-1.8x | **~2x faster decode than Gorilla** | chain replay | general time series |
 | Elf (2023-03) | - | 0.9-1.7x;<br>~2.5x on 2-decimal prices | fast | chain replay | general time series |
@@ -35,7 +39,8 @@ Comparison of packing of data with three patterns:
 | ZFP (2014-12) | preset rate, **error bound** (e.g. 4-16 bits/value) | - | **very fast** | block | scientific grids |
 | LeCo (2024-06) | - | strong on correlated series | fast | block | offline block storage |
 
-Ratios are corpus-averaged over described patterns, on the same basis (bytes vs raw float64).
+Ratios are corpus-averaged over described patterns, on the same basis (bytes vs raw float64).  
+NibblePack ratios are min/max of per-pattern averages over the 19 amplitudes, all three patterns included.
 
 ![alt text](docs/int.webp)
 Packing of int values, bytes on the Y-axis, amplitude on the X-axis (e.g.: 3 is ±100, 4 is ±1000, 19 is ±1e+18).  

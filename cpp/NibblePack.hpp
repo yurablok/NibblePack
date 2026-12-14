@@ -63,22 +63,22 @@ enum class TagR : uint8_t {
 };
 
 enum class TagV : uint8_t {
-    Int_p0,   // 0xxx
-    Int_p1,   // 0xxx
-    Int_p2,   // 0xxx
-    Int_p3,   // 0xxx
-    Int_m3,   // 0xxx
-    Int_m2,   // 0xxx
-    Int_m1,   // 0xxx
-    Tag,      // 0111
-    VarIntP0, // 10sx
-    VarIntP1, // 10sx
-    VarIntM0, // 10sx
-    VarIntM1, // 10sx
-    VarFloat0,// 110x
-    VarFloat1,// 110x
-    FloatXOR0,// 1110
-    End,      // 1111
+    Int_p0,     // 0xxx
+    Int_p1,     // 0xxx
+    Int_p2,     // 0xxx
+    Int_p3,     // 0xxx
+    Int_m3,     // 0xxx
+    Int_m2,     // 0xxx
+    Int_m1,     // 0xxx
+    Tag,        // 0111
+    VarIntP0,   // 10sx
+    VarIntP1,   // 10sx
+    VarIntM0,   // 10sx
+    VarIntM1,   // 10sx
+    FloatSteps, // 1100
+    FloatXOR,   // 1101
+    FloatXOR0,  // 1110
+    End,        // 1111
 };
 static_assert(uint32_t(TagV::End) == 0xF, "");
 
@@ -422,7 +422,7 @@ public:
 
 # if defined(NIBBLE_PACK_STATISTICS)
     std::array<uint32_t, 9> idist; // 3, 5, 7, 10, 17, 27, 38, 49, 64 bits
-    std::array<uint32_t, 9> fdist; // VarFloat::E11M52 - VarFloat::E3M4
+    std::array<uint32_t, 4> fdist; // FloatXOR0, FloatXOR, FloatSteps, absolute
 # endif
 
 private:

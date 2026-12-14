@@ -47,21 +47,21 @@ const c_tag = {
 } as const;
 
 const c_tagV = {
-    Int_p0: 0,
-    Int_p1: 1,
-    Int_p2: 2,
-    Int_p3: 3,
-    Int_m3: 4,
-    Int_m2: 5,
-    Int_m1: 6,
-    Tag: 7,
-    VarIntP0: 8,
-    VarIntP1: 9,
-    VarIntM0: 10,
-    VarIntM1: 11,
-    VarFloat0: 12,
-    VarFloat1: 13,
-    FloatXOR0: 14,
+    Int_p0: 0,      // 0xxx
+    Int_p1: 1,      // 0xxx
+    Int_p2: 2,      // 0xxx
+    Int_p3: 3,      // 0xxx
+    Int_m3: 4,      // 0xxx
+    Int_m2: 5,      // 0xxx
+    Int_m1: 6,      // 0xxx
+    Tag: 7,         // 0111
+    VarIntP0: 8,    // 10sx
+    VarIntP1: 9,    // 10sx
+    VarIntM0: 10,   // 10sx
+    VarIntM1: 11,   // 10sx
+    FloatSteps: 12, // 1100
+    FloatXOR: 13,   // 1101
+    FloatXOR0: 14,  // 1110
     End: 15,
 } as const;
 
@@ -146,20 +146,8 @@ const c_varIntCount4: Readonly<Record<number, number | undefined>> = {
     8: 6,
 };
 
-const c_varFloatCount4: Readonly<Record<number, number | undefined>> = {
-    1: 1,
-    2: 1,
-    3: 2,
-    4: 2,
-    5: 3,
-    6: 4,
-    7: 5,
-    8: 7,
-    9: 9,
-};
-
-const c_floatMlens = [8, 11, 18, 21, 28, 35, 42, 53] as const;
-const c_floatCount4s = [1, 1, 2, 2, 3, 4, 5, 7] as const;
+const c_varFloatCount4 = [1, 1, 2, 3, 4, 5, 6, 7] as const;
+const c_floatCaps = [7, 10, 17, 24, 31, 38, 45, 52] as const;
 
 const c_textEncoder = new TextEncoder();
 const c_textDecoder = new TextDecoder("utf-8");
@@ -206,6 +194,78 @@ function countrZero(bits: bigint): number {
         count++;
     }
     return count;
+}
+
+function ldexp(value: number, exponent: number): number {
+    if (value === 0 || !Number.isFinite(value)) {
+        return value;
+    }
+    if (exponent < -1074) {
+        return value > 0 ? 0 : -0;
+    }
+    if (exponent <= 1023) {
+        return value * Math.pow(2, exponent);
+    }
+    const head = value * Math.pow(2, 1023);
+    if (!Number.isFinite(head)) {
+        return head;
+    }
+    return head * Math.pow(2, exponent - 1023);
+}
+
+function unitExp2(bits: bigint): number | null {
+    if (bits === 0n || bits === (1n << 63n)) {
+        return null;
+    }
+    const exponent = Number((bits >> 52n) & 0x7FFn);
+    const trail = countrZero(bits);
+    return exponent === 0 ? trail - 1074 : exponent - 1075 + trail;
+}
+
+function snapPrediction(prediction: number, exponent: number): number | null {
+    const scaled = ldexp(prediction, -exponent);
+    if (!Number.isFinite(scaled)) {
+        return null;
+    }
+    const snapped = ldexp(Math.floor(scaled + 0.5), exponent);
+    return Number.isFinite(snapped) ? snapped : null;
+}
+
+function floatClass(bits: number): readonly [number, number] | null {
+    for (let k = 0; k < c_floatCaps.length; k++) {
+        if (bits <= c_floatCaps[k]) {
+            return [k + 1, c_varFloatCount4[k]];
+        }
+    }
+    return null;
+}
+
+function floatSteps(q: number, prediction: number, p1Bits: bigint):
+        bigint | null {
+    // The whole number of u-steps from the snapped prediction, or null
+    // when the decoder would not reproduce q bit-exactly.
+    const exponent = unitExp2(p1Bits);
+    if (exponent === null || !Number.isFinite(prediction)) {
+        return null;
+    }
+    const snapped = snapPrediction(prediction, exponent);
+    if (snapped === null) {
+        return null;
+    }
+    const scaled = ldexp(q - snapped, -exponent);
+    if (!Number.isFinite(scaled)) {
+        return null;
+    }
+    const rounded = scaled === 0 ? 0 : Math.floor(scaled + 0.5);
+    if (rounded !== scaled || !(Math.abs(rounded) < 2 ** 62)) {
+        return null;
+    }
+    const n = BigInt(rounded);
+    const tick = ldexp(Number(n), exponent);
+    if (!Number.isFinite(tick)) {
+        return null;
+    }
+    return bitsOf(snapped + tick) === bitsOf(q) ? n : null;
 }
 
 function intToJs(value: bigint): number | bigint {
@@ -900,51 +960,8 @@ class Writer {
         }
     }
 
-    private writeFloat(quantized: number): void {
-        const prediction = 2.0 * this.prevFloat - this.prev2Float;
-        const x = bitsOf(quantized) ^ bitsOf(prediction);
-        if (x === 0n) {
-            this.nibble(c_tagV.FloatXOR0);
-            this.prev2Float = this.prevFloat;
-            this.prevFloat = prediction;
-            return;
-        }
-        if (bitsOf(quantized) === 0n) {
-            this.nibble(c_tagV.Tag);
-            this.nibble(c_tag.FloatZero);
-            this.prev2Float = this.prevFloat;
-            this.prevFloat = 0.0;
-            return;
-        }
-        const lead = countlZero(x);
-        const trail = countrZero(x);
-        const mlen = 64 - lead - trail;
-        if (54 <= mlen) {
-            this.nibble(c_tagV.VarFloat0 | Number((x >> 63n) & 1n));
-            for (let i = 0; i < 9; i++) {
-                const shift = (9 - i - 1) * 3 + 9 * 4;
-                const variable = i < 8 ? 0x8 : 0x0;
-                this.nibble(variable
-                    | Number((x >> BigInt(shift)) & 0x7n));
-            }
-            for (let i = 0; i < 9; i++) {
-                const shift = (9 - i - 1) * 4;
-                this.nibble(Number((x >> BigInt(shift)) & 0xFn));
-            }
-            this.prev2Float = this.prevFloat;
-            this.prevFloat = quantized;
-            this.prevTrailZeros = trail;
-            return;
-        }
-        let cls = 0;
-        while (c_floatMlens[cls] < mlen) {
-            cls++;
-        }
-        const count3b = cls + 1;
-        const count4b = c_floatCount4s[cls];
-        const value = x >> BigInt(trail);
-        this.nibble(c_tagV.VarFloat0
-            | Number((value >> BigInt(c_floatMlens[cls] - 1)) & 1n));
+    private writeFloatPayload(value: bigint, count3b: number,
+            count4b: number): void {
         for (let i = 0; i < count3b; i++) {
             const shift = (count3b - i - 1) * 3 + count4b * 4;
             const variable = i < count3b - 1 ? 0x8 : 0x0;
@@ -955,18 +972,86 @@ class Writer {
             const shift = (count4b - i - 1) * 4;
             this.nibble(Number((value >> BigInt(shift)) & 0xFn));
         }
-        const delta = trail - this.prevTrailZeros;
-        if (-7 <= delta && delta <= 7) {
-            this.nibble(delta + 7);
+    }
+
+    private writeFloat(quantized: number): void {
+        const qb = bitsOf(quantized);
+        const prediction = 2.0 * this.prevFloat - this.prev2Float;
+        const x = qb ^ bitsOf(prediction);
+        if (x === 0n) {
+            this.nibble(c_tagV.FloatXOR0);
+            this.prev2Float = this.prevFloat;
+            this.prevFloat = prediction;
+            return;
         }
-        else {
-            this.nibble(0xF);
-            this.nibble((trail >> 4) & 0xF);
-            this.nibble(trail & 0xF);
+        if (qb === 0n) {
+            this.nibble(c_tagV.Tag);
+            this.nibble(c_tag.FloatZero);
+            this.prev2Float = this.prevFloat;
+            this.prevFloat = 0.0;
+            return;
+        }
+        const trail = countrZero(x);
+        const mlen = 64 - countlZero(x) - trail;
+        const delta = trail - this.prevTrailZeros;
+        const xorClass = floatClass(mlen);
+        const xorCost = xorClass === null ? null
+            : 1 + xorClass[0] + xorClass[1]
+                + (-7 <= delta && delta <= 7 ? 1 : 3);
+        const steps = floatSteps(quantized, prediction,
+            bitsOf(this.prevFloat));
+        let stepsClass: readonly [number, number] | null = null;
+        let stepsCost: number | null = null;
+        if (steps !== null) {
+            const magnitude = steps < 0n ? -steps : steps;
+            const bits = magnitude === 0n ? 1
+                : 1 + magnitude.toString(2).length;
+            stepsClass = floatClass(bits);
+            if (stepsClass !== null) {
+                stepsCost = 1 + stepsClass[0] + stepsClass[1];
+            }
+        }
+        const absCost = 19;
+        if (xorClass !== null && xorCost !== null && xorCost <= absCost
+                && (stepsCost === null || xorCost <= stepsCost)) {
+            this.nibble(c_tagV.FloatXOR);
+            this.writeFloatPayload(x >> BigInt(trail),
+                xorClass[0], xorClass[1]);
+            if (-7 <= delta && delta <= 7) {
+                this.nibble(delta + 7);
+            }
+            else {
+                this.nibble(0xF);
+                this.nibble((trail >> 4) & 0xF);
+                this.nibble(trail & 0xF);
+            }
+            this.prev2Float = this.prevFloat;
+            this.prevFloat = quantized;
+            this.prevTrailZeros = trail;
+            return;
+        }
+        if (steps !== null && stepsClass !== null
+                && stepsCost !== null && stepsCost <= absCost) {
+            const count3b = stepsClass[0];
+            const count4b = stepsClass[1];
+            const capacity = 3 * count3b + 4 * count4b;
+            const magnitude = steps < 0n ? -steps : steps;
+            const payload = (magnitude
+                    & ((1n << BigInt(capacity - 1)) - 1n))
+                | ((steps < 0n ? 1n : 0n) << BigInt(capacity - 1));
+            this.nibble(c_tagV.FloatSteps);
+            this.writeFloatPayload(payload, count3b, count4b);
+            this.prev2Float = this.prevFloat;
+            this.prevFloat = quantized;
+            return;
+        }
+        this.nibble(c_tagV.FloatSteps);
+        this.writeFloatPayload(1n << 6n, 1, 1);
+        for (let i = 0; i < 16; i++) {
+            this.nibble(Number((qb >> BigInt(60 - i * 4)) & 0xFn));
         }
         this.prev2Float = this.prevFloat;
         this.prevFloat = quantized;
-        this.prevTrailZeros = trail;
     }
 
     private quantizeFloat(value: number, shift: number): number {
@@ -1616,8 +1701,8 @@ class Reader {
                     mutate(new Int65(), new Int65());
                     chainCold = true;
                 }
-                else if (tagv === c_tagV.VarFloat0
-                        || tagv === c_tagV.VarFloat1) {
+                else if (tagv === c_tagV.FloatSteps
+                        || tagv === c_tagV.FloatXOR) {
                     this.prevFloat = 0.0;
                     this.prev2Float = 0.0;
                     chainCold = true;
@@ -1687,8 +1772,9 @@ class Reader {
                 value.state.floating = prediction;
                 return true;
             }
-            if (tagv === c_tagV.VarFloat0 || tagv === c_tagV.VarFloat1) {
-                let bits = BigInt(tagv & 0x1);
+            if (tagv === c_tagV.FloatSteps || tagv === c_tagV.FloatXOR) {
+                const steps = tagv === c_tagV.FloatSteps;
+                let bits = 0n;
                 let count3b = 0;
                 while ((this.nibbleIdxValue >> 1) < this.size_B) {
                     const nbl = this.nibble();
@@ -1697,7 +1783,7 @@ class Reader {
                     if ((nbl & 0x8) !== 0) {
                         continue;
                     }
-                    const count4b = c_varFloatCount4[count3b];
+                    const count4b = c_varFloatCount4[count3b - 1];
                     if (count4b === undefined) {
                         return this.fail();
                     }
@@ -1707,18 +1793,49 @@ class Reader {
                         }
                         bits = (bits << 4n) | BigInt(this.nibble());
                     }
-                    let trail: number;
-                    if (count3b === 9) {
-                        if (bits === 0n) {
-                            return this.fail();
+                    let decoded: number;
+                    if (steps) {
+                        const capacity = 3 * count3b + 4 * count4b;
+                        if (count3b === 1 && count4b === 1
+                                && bits === (1n << 6n)) {
+                            let raw = 0n;
+                            for (let i = 0; i < 16; i++) {
+                                if (this.size_B
+                                        <= (this.nibbleIdxValue >> 1)) {
+                                    return this.fail();
+                                }
+                                raw = (raw << 4n) | BigInt(this.nibble());
+                            }
+                            decoded = floatOfBits(raw);
                         }
-                        trail = countrZero(bits);
+                        else {
+                            const exponent = unitExp2(
+                                bitsOf(this.prevFloat));
+                            if (exponent === null) {
+                                return this.fail();
+                            }
+                            const prediction = 2.0 * this.prevFloat
+                                - this.prev2Float;
+                            const snapped = snapPrediction(
+                                prediction, exponent);
+                            if (snapped === null) {
+                                return this.fail();
+                            }
+                            const sign = (bits
+                                >> BigInt(capacity - 1)) & 1n;
+                            const magnitude = bits
+                                & ((1n << BigInt(capacity - 1)) - 1n);
+                            const n = sign === 1n ? -magnitude : magnitude;
+                            decoded = snapped
+                                + ldexp(Number(n), exponent);
+                        }
                     }
                     else {
                         if (this.size_B <= (this.nibbleIdxValue >> 1)) {
                             return this.fail();
                         }
                         const t = this.nibble();
+                        let trail: number;
                         if (t === 0xF) {
                             if (this.size_B
                                     <= (this.nibbleIdxValue >> 1)) {
@@ -1739,14 +1856,14 @@ class Reader {
                             return this.fail();
                         }
                         bits = (bits << BigInt(trail)) & c_uint64Max;
+                        const prediction = 2.0 * this.prevFloat
+                            - this.prev2Float;
+                        decoded = floatOfBits(
+                            bitsOf(prediction) ^ bits);
+                        this.prevTrailZeros = trail;
                     }
-                    const prediction = 2.0 * this.prevFloat
-                        - this.prev2Float;
-                    const decoded = floatOfBits(
-                        bitsOf(prediction) ^ bits);
                     this.prev2Float = this.prevFloat;
                     this.prevFloat = decoded;
-                    this.prevTrailZeros = trail;
                     value.state.variant = c_variant.Float;
                     value.state.floating = decoded;
                     return true;

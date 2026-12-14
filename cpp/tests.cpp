@@ -5,10 +5,12 @@ using Niblp::fp_t;
 #include <iostream>
 #include <fstream>
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iomanip>
 #include <limits>
 #if defined(NIBBLE_PACK_CPP_LIB_STRING_VIEW)
 #   include <string_view>
@@ -392,6 +394,30 @@ void test_NibblePack() {
             }
         });
     });
+
+    // Steps and absolute float records round-trip bit-exactly.
+    {
+        Niblp::Writer exactWriter;
+        exactWriter.tolerance_prc(0.0f);
+        exactWriter.array([&](Niblp::Array array) {
+            array.value(1.5).value(1.25).value(2.5);
+            array.value(-1.0000000000000002).value(1.0);
+        });
+        Niblp::Reader exactReader;
+        exactReader.assign(exactWriter.buffer.data(),
+            exactWriter.buffer.size());
+        static const double expected[] = {
+            1.5, 1.25, 2.5, -1.0000000000000002, 1.0,
+        };
+        exactReader.parse([&](const Niblp::Value& value) {
+            assert(value.is_array());
+            value.array([&](uint32_t idx, const Niblp::Value& item) {
+                assert(idx < sizeof(expected) / sizeof(expected[0]));
+                assert(item.is_float());
+                assert(item.as_float64() == expected[idx]);
+            });
+        });
+    }
 
     // [ 1.0, +Inf, 2.0, NaN, 3.0, -Inf, 0.0, 4.0 ]
     writer.reset();
@@ -1237,6 +1263,10 @@ void compare() {
         amplitude *= 10.0;
     }
 
+    const std::array<std::array<uint32_t, steps>, 3> float64Lossy = {{
+        stat[0], stat[1], stat[2],
+    }};
+
     wnblp.tolerance_prc(0.0f);
 
     amplitude = 1.0;
@@ -1416,6 +1446,43 @@ void compare() {
         csv << "\n";
         amplitude *= 10.0;
     }
+
+    const std::array<std::array<uint32_t, steps>, 3> float64Lossless = {{
+        stat[0], stat[1], stat[2],
+    }};
+
+    // README metric: per-pattern average bytes over the amplitudes, against
+    // the raw float64 array, all patterns included in both ranges.
+    const auto ratio = [&](const std::array<uint32_t, steps>& sizes) {
+        uint64_t total = 0;
+        for (const uint32_t size_B : sizes) {
+            total += size_B;
+        }
+        return double(duration_ms * int32_t(sizeof(double)))
+            / (double(total) / double(steps));
+    };
+    const double lossySin = ratio(float64Lossy[0]);
+    const double lossyTri = ratio(float64Lossy[1]);
+    const double lossyRand = ratio(float64Lossy[2]);
+    const double losslessSin = ratio(float64Lossless[0]);
+    const double losslessTri = ratio(float64Lossless[1]);
+    const double losslessRand = ratio(float64Lossless[2]);
+    const double lossyMin = std::min(lossySin, std::min(lossyTri, lossyRand));
+    const double lossyMax = std::max(lossySin, std::max(lossyTri, lossyRand));
+    const double losslessMin = std::min(losslessSin, std::min(losslessTri, losslessRand));
+    const double losslessMax = std::max(losslessSin, std::max(losslessTri, losslessRand));
+
+    std::cout << "\n" << std::fixed << std::setprecision(1);
+    std::cout << "NibblePack float64 compression (average over "
+        << steps << " amplitudes, vs "
+        << duration_ms * int32_t(sizeof(double)) << " raw bytes):\n";
+    std::cout << "  lossy:    sin " << lossySin
+        << "x, tri " << lossyTri << "x, rand " << lossyRand
+        << "x => " << lossyMin << "-" << lossyMax << "x\n";
+    std::cout << "  lossless: sin " << losslessSin
+        << "x, tri " << losslessTri << "x, rand " << losslessRand
+        << "x => " << losslessMin << "-" << losslessMax << "x\n";
+    std::cout << std::defaultfloat << std::setprecision(6);
 }
 #endif // NIBLP_TEST_NO_MSGPACK
 

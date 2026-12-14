@@ -9,6 +9,14 @@ using Niblp::fp_t;
 #include <limits>
 
 
+#if defined(_MSC_VER)
+#   define NIBLP_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) or defined(__clang__)
+#   define NIBLP_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#   define NIBLP_FORCE_INLINE inline
+#endif
+
 namespace c { namespace {
 
 constexpr int32_t int3min = -3;
@@ -377,6 +385,58 @@ bool Reader::nextTag(Value& value) {
     }
 }
 
+namespace {
+
+// Exponent of the least significant set bit; INT32_MIN for +/-0.
+NIBLP_FORCE_INLINE int32_t unitExp2(uint64_t bits) {
+    if ((bits << 1) == 0) {
+        return INT32_MIN;
+    }
+    const int32_t exponent = int32_t((bits >> 52) & 0x7FF);
+    const int32_t trail = int32_t(countr_zero(bits));
+    if (exponent == 0) {
+        return trail - 1074;
+    }
+    return exponent - 1075 + trail;
+}
+
+// std::ldexp(value, power) fast path for normal results; the bit field
+// changes only by the exponent, so the result is exact and bit-identical.
+NIBLP_FORCE_INLINE double scale2(double value, int32_t power) {
+    const uint64_t bits = bit_cast<uint64_t>(value);
+    const uint32_t exponent = uint32_t((bits >> 52) & 0x7FF);
+    const int64_t shifted = int64_t(exponent) + int64_t(power);
+    if (exponent == 0 or exponent == 0x7FF
+            or shifted <= 0 or shifted >= 0x7FF) {
+        return std::ldexp(value, power);
+    }
+    return bit_cast<double>((bits & ~(uint64_t(0x7FF) << 52))
+        | (uint64_t(shifted) << 52));
+}
+
+// floor(value + 0.5) without a libm call; above 2^52 every double is integral.
+NIBLP_FORCE_INLINE double floorHalf(double value) {
+    const double shifted = value + 0.5;
+    constexpr double limit = double(uint64_t(1) << 52);
+    if (shifted == 0.0 or not (shifted > -limit and shifted < limit)) {
+        return shifted;
+    }
+    const int64_t truncated = int64_t(shifted);
+    return double(truncated) > shifted
+        ? double(truncated - 1) : double(truncated);
+}
+
+NIBLP_FORCE_INLINE bool snapPrediction(double prediction, int32_t exponent, double& snapped) {
+    const double scaled = scale2(prediction, -exponent);
+    if (not std::isfinite(scaled)) {
+        return false;
+    }
+    snapped = scale2(floorHalf(scaled), exponent);
+    return std::isfinite(snapped);
+}
+
+} // namespace
+
 bool Reader::nextTagV(Value& value) {
     value.m_variant = Value::Variant::Undefined;
     Int65& prevInt = m_sizeChain ? m_prevSize : m_prevInt;
@@ -431,7 +491,7 @@ bool Reader::nextTagV(Value& value) {
                 prev2Int = {};
                 chainCold = true;
                 break;
-            case TagV::VarFloat0: case TagV::VarFloat1:
+            case TagV::FloatSteps: case TagV::FloatXOR:
                 m_prevFloat = 0.0;
                 m_prev2Float = 0.0;
                 chainCold = true;
@@ -564,9 +624,10 @@ bool Reader::nextTagV(Value& value) {
             value.m_union.f64 = m_prevFloat;
             return true;
         }
-        case TagV::VarFloat0:
-        case TagV::VarFloat1: {
-            bits = uint8_t(tagv) & 0x1;
+        case TagV::FloatSteps:
+        case TagV::FloatXOR: {
+            const bool steps = tagv == TagV::FloatSteps;
+            bits = 0;
             while (m_nibbleIdx / 2 < m_size_B) {
                 const uint8_t nbl = nibble();
                 if ((nbl & 0x8) != 0) {
@@ -583,12 +644,11 @@ bool Reader::nextTagV(Value& value) {
                     case 1: count4b = 1; break;
                     case 2: count4b = 1; break;
                     case 3: count4b = 2; break;
-                    case 4: count4b = 2; break;
-                    case 5: count4b = 3; break;
-                    case 6: count4b = 4; break;
-                    case 7: count4b = 5; break;
+                    case 4: count4b = 3; break;
+                    case 5: count4b = 4; break;
+                    case 6: count4b = 5; break;
+                    case 7: count4b = 6; break;
                     case 8: count4b = 7; break;
-                    case 9: count4b = 9; break;
                     default:
                         assert(false);
                         m_nibbleIdx = m_size_B * 2;
@@ -602,34 +662,74 @@ bool Reader::nextTagV(Value& value) {
                         bits <<= 4;
                         bits |= nibble();
                     }
-                    uint32_t trail = 0;
-                    if (count3b == 9) {
-                        trail = uint32_t(countr_zero(bits));
+                    if (steps) {
+                        const uint32_t capacity = 3 * count3b + 4 * count4b;
+                        // sign 1 + magnitude 0 is reserved for the absolute
+                        // 64-bit escape, so n = 0 always travels as +0.
+                        if (count3b == 1 and count4b == 1
+                                and bits == (uint64_t(1) << 6)) {
+                            uint64_t raw = 0;
+                            for (uint8_t i = 0; i < 16; ++i) {
+                                if (m_size_B <= m_nibbleIdx / 2) {
+                                    m_nibbleIdx = m_size_B * 2;
+                                    return false;
+                                }
+                                raw = (raw << 4) | nibble();
+                            }
+                            const double y = bit_cast<double>(raw);
+                            m_prev2Float = m_prevFloat;
+                            m_prevFloat = y;
+                            value.m_variant = Value::Variant::Float;
+                            value.m_union.f64 = y;
+                            return true;
+                        }
+                        const int32_t exponent = unitExp2(
+                            bit_cast<uint64_t>(m_prevFloat));
+                        double snapped = 0.0;
+                        if (exponent == INT32_MIN
+                                or not snapPrediction(
+                                    2.0 * m_prevFloat - m_prev2Float,
+                                    exponent, snapped)) {
+                            m_nibbleIdx = m_size_B * 2;
+                            return false;
+                        }
+                        const uint64_t sign =
+                            (bits >> (capacity - 1)) & 0x1;
+                        const uint64_t magnitude = bits
+                            & ((uint64_t(1) << (capacity - 1)) - 1);
+                        const int64_t n = sign
+                            ? -int64_t(magnitude) : int64_t(magnitude);
+                        const double y = snapped
+                            + std::ldexp(double(n), exponent);
+                        m_prev2Float = m_prevFloat;
+                        m_prevFloat = y;
+                        value.m_variant = Value::Variant::Float;
+                        value.m_union.f64 = y;
+                        return true;
                     }
-                    else {
+                    if (m_size_B <= m_nibbleIdx / 2) {
+                        m_nibbleIdx = m_size_B * 2;
+                        return false;
+                    }
+                    const uint8_t t = nibble();
+                    uint32_t trail = 0;
+                    if (t == 0xF) {
                         if (m_size_B <= m_nibbleIdx / 2) {
                             m_nibbleIdx = m_size_B * 2;
                             return false;
                         }
-                        const uint8_t t = nibble();
-                        if (t == 0xF) {
-                            if (m_size_B <= m_nibbleIdx / 2) {
-                                m_nibbleIdx = m_size_B * 2;
-                                return false;
-                            }
-                            const uint8_t hi = nibble();
-                            if (m_size_B <= m_nibbleIdx / 2) {
-                                m_nibbleIdx = m_size_B * 2;
-                                return false;
-                            }
-                            const uint8_t lo = nibble();
-                            trail = uint32_t(hi) * 16 + uint32_t(lo);
+                        const uint8_t hi = nibble();
+                        if (m_size_B <= m_nibbleIdx / 2) {
+                            m_nibbleIdx = m_size_B * 2;
+                            return false;
                         }
-                        else {
-                            trail = m_prevTrailZeros + uint32_t(t) - 7;
-                        }
-                        bits <<= trail;
+                        const uint8_t lo = nibble();
+                        trail = uint32_t(hi) * 16 + uint32_t(lo);
                     }
+                    else {
+                        trail = m_prevTrailZeros + uint32_t(t) - 7;
+                    }
+                    bits <<= trail;
                     const double P = 2.0 * m_prevFloat - m_prev2Float;
                     const double y = bit_cast<double>(bit_cast<uint64_t>(P) ^ bits);
                     m_prev2Float = m_prevFloat;
@@ -896,7 +996,7 @@ void Writer::map(const std::function<void(Map)>& handler, int8_t version) {
     }
 }
 
-void Writer::nibble(uint8_t nibble) {
+NIBLP_FORCE_INLINE void Writer::nibble(uint8_t nibble) {
     //nibble &= 0x0F;
     if (m_isHighNibbleEmpty) {
         buffer.push_back(uint8_t(nibble << 4)); // | uint8_t(Tag::End));
@@ -1157,75 +1257,163 @@ void Writer::value(double number) {
     writeFloat(q);
 }
 
+namespace {
+
+NIBLP_FORCE_INLINE bool floatClass(uint32_t bits, uint8_t& count3b, uint8_t& count4b) {
+    if (bits > 52) {
+        return false;
+    }
+    if (bits <= 7) {
+        count3b = 1;
+        count4b = 1;
+    }
+    else {
+        const uint8_t c3 = uint8_t((bits + 3) / 7 + 1);
+        count3b = c3;
+        count4b = uint8_t(c3 - 1);
+    }
+    return true;
+}
+
+// The whole number of u-steps from the snapped prediction, or false
+// when the decoder would not reproduce q bit-exactly.
+NIBLP_FORCE_INLINE bool floatSteps(double q, double P, uint64_t p1Bits, int64_t& n) {
+    const int32_t exponent = unitExp2(p1Bits);
+    double snapped = 0.0;
+    if (exponent == INT32_MIN or not std::isfinite(P)
+            or not snapPrediction(P, exponent, snapped)) {
+        return false;
+    }
+    const double scaled = scale2(q - snapped, -exponent);
+    if (not std::isfinite(scaled)) {
+        return false;
+    }
+    const double rounded = floorHalf(scaled);
+    constexpr double stepLimit = double(uint64_t(1) << 62);
+    if (rounded != scaled or not (std::abs(rounded) < stepLimit)) {
+        return false;
+    }
+    n = int64_t(rounded);
+    const double tick = scale2(double(n), exponent);
+    return std::isfinite(tick)
+        and bit_cast<uint64_t>(snapped + tick) == bit_cast<uint64_t>(q);
+}
+
+} // namespace
+
 void Writer::writeFloat(double q) {
     const double P = 2.0 * m_prevFloat - m_prev2Float;
-    const uint64_t x = bit_cast<uint64_t>(q) ^ bit_cast<uint64_t>(P);
-# if defined(NIBBLE_PACK_STATISTICS)
-    ++fdist[x == 0 ? 0 : 1];
-# endif
+    const uint64_t qb = bit_cast<uint64_t>(q);
+    const uint64_t x = qb ^ bit_cast<uint64_t>(P);
     if (x == 0) {
+#     if defined(NIBBLE_PACK_STATISTICS)
+        ++fdist[0];
+#     endif
         nibble(uint8_t(TagV::FloatXOR0));
         m_prev2Float = m_prevFloat;
         m_prevFloat = P;
         return;
     }
-    if (bit_cast<uint64_t>(q) == 0) {
+    if (qb == 0) {
         nibble(uint8_t(TagV::Tag));
         nibble(uint8_t(Tag::FloatZero));
         m_prev2Float = m_prevFloat;
         m_prevFloat = 0.0;
         return;
     }
-    const uint32_t lead = uint32_t(countl_zero(x));
     const uint32_t trail = uint32_t(countr_zero(x));
-    const uint32_t mlen = 64 - lead - trail;
-    if (mlen >= 54) {
-        nibble(uint8_t(TagV::VarFloat0) | uint8_t((x >> 63) & 0x1));
-        for (uint8_t i = 0; i < 9; ++i) {
-            const uint8_t shift = uint8_t((9 - i - 1) * 3 + 9 * 4);
-            const uint8_t var = i < 8 ? 0x8 : 0x0;
-            nibble(var | uint8_t((x >> shift) & 0x7));
+    const uint32_t mlen = 64 - uint32_t(countl_zero(x)) - trail;
+    const int32_t d = int32_t(trail) - int32_t(m_prevTrailZeros);
+    const bool trailFits = -7 <= d and d <= 7;
+    uint8_t xorC3 = 0;
+    uint8_t xorC4 = 0;
+    const bool xorFits = floatClass(mlen, xorC3, xorC4);
+    const uint32_t xorCost = xorFits
+        ? 1 + xorC3 + xorC4 + (trailFits ? 1 : 3) : 0;
+
+    int64_t steps = 0;
+    uint64_t stepsMagnitude = 0;
+    bool stepsNegative = false;
+    uint8_t stepsC3 = 0;
+    uint8_t stepsC4 = 0;
+    bool stepsFits = false;
+    uint32_t stepsCost = 0;
+    if (floatSteps(q, P, bit_cast<uint64_t>(m_prevFloat), steps)) {
+        stepsNegative = steps < 0;
+        stepsMagnitude = stepsNegative
+            ? uint64_t(0) - uint64_t(steps) : uint64_t(steps);
+        const uint32_t bits = stepsMagnitude == 0
+            ? 1 : 65 - uint32_t(countl_zero(stepsMagnitude));
+        stepsFits = floatClass(bits, stepsC3, stepsC4);
+        if (stepsFits) {
+            stepsCost = 1 + stepsC3 + stepsC4;
         }
-        for (uint8_t i = 0; i < 9; ++i) {
-            const uint8_t shift = uint8_t((9 - i - 1) * 4);
-            nibble(uint8_t((x >> shift) & 0xF));
-        }
-        m_prev2Float = m_prevFloat;
-        m_prevFloat = q;
-        m_prevTrailZeros = trail;
-        return;
     }
-    static constexpr uint8_t mlens[8] = { 8, 11, 18, 21, 28, 35, 42, 53 };
-    static constexpr uint8_t count4s[8] = { 1, 1, 2, 2, 3, 4, 5, 7 };
-    uint8_t k = 0;
-    while (mlens[k] < mlen) {
-        ++k;
+
+    uint64_t value = 0;
+    uint8_t count3b = 1;
+    uint8_t count4b = 1;
+    bool xorRecord = false;
+    bool absolute = false;
+    if (xorFits and (not stepsFits or xorCost <= stepsCost)) {
+#     if defined(NIBBLE_PACK_STATISTICS)
+        ++fdist[1];
+#     endif
+        nibble(uint8_t(TagV::FloatXOR));
+        value = x >> trail;
+        count3b = xorC3;
+        count4b = xorC4;
+        xorRecord = true;
     }
-    const uint8_t count3b = uint8_t(k + 1);
-    const uint8_t count4b = count4s[k];
-    const uint64_t v = x >> trail;
-    nibble(uint8_t(TagV::VarFloat0) | uint8_t((v >> (mlens[k] - 1)) & 0x1));
+    else if (stepsFits) {
+#     if defined(NIBBLE_PACK_STATISTICS)
+        ++fdist[2];
+#     endif
+        const uint8_t capacity = uint8_t(3 * stepsC3 + 4 * stepsC4);
+        value = (stepsMagnitude
+                & ((uint64_t(1) << (capacity - 1)) - 1))
+            | (uint64_t(stepsNegative ? 1 : 0) << (capacity - 1));
+        nibble(uint8_t(TagV::FloatSteps));
+        count3b = stepsC3;
+        count4b = stepsC4;
+    }
+    else {
+#     if defined(NIBBLE_PACK_STATISTICS)
+        ++fdist[3];
+#     endif
+        nibble(uint8_t(TagV::FloatSteps));
+        value = uint64_t(1) << 6;
+        absolute = true;
+    }
     for (uint8_t i = 0; i < count3b; ++i) {
         const uint8_t shift = uint8_t((count3b - i - 1) * 3 + count4b * 4);
         const uint8_t var = i < (count3b - 1) ? 0x8 : 0x0;
-        nibble(var | uint8_t((v >> shift) & 0x7));
+        nibble(var | uint8_t((value >> shift) & 0x7));
     }
     for (uint8_t i = 0; i < count4b; ++i) {
         const uint8_t shift = uint8_t((count4b - i - 1) * 4);
-        nibble(uint8_t((v >> shift) & 0xF));
+        nibble(uint8_t((value >> shift) & 0xF));
     }
-    const int32_t d = int32_t(trail) - int32_t(m_prevTrailZeros);
-    if (-7 <= d and d <= 7) {
-        nibble(uint8_t(d + 7));
+    if (xorRecord) {
+        if (trailFits) {
+            nibble(uint8_t(d + 7));
+        }
+        else {
+            nibble(0xF);
+            nibble(uint8_t((trail >> 4) & 0xF));
+            nibble(uint8_t(trail & 0xF));
+        }
     }
-    else {
-        nibble(0xF);
-        nibble(uint8_t((trail >> 4) & 0xF));
-        nibble(uint8_t(trail & 0xF));
+    else if (absolute) {
+        for (uint8_t i = 0; i < 16; ++i) {
+            nibble(uint8_t((qb >> (60 - i * 4)) & 0xF));
+        }
     }
     m_prev2Float = m_prevFloat;
     m_prevFloat = q;
-    m_prevTrailZeros = trail;
+    if (xorRecord) {
+        m_prevTrailZeros = trail;
+    }
 }
 
 void Writer::value(std::string_view string) {

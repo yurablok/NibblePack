@@ -75,22 +75,22 @@ class TagR:
 
 class TagV:
     """The value nibble (container elements)."""
-    Int_p0 = 0     # 0xxx
-    Int_p1 = 1     # 0xxx
-    Int_p2 = 2     # 0xxx
-    Int_p3 = 3     # 0xxx
-    Int_m3 = 4     # 0xxx
-    Int_m2 = 5     # 0xxx
-    Int_m1 = 6     # 0xxx
-    Tag = 7        # 0111
-    VarIntP0 = 8   # 10sx
-    VarIntP1 = 9   # 10sx
-    VarIntM0 = 10  # 10sx
-    VarIntM1 = 11  # 10sx
-    VarFloat0 = 12 # 110x
-    VarFloat1 = 13 # 110x
-    FloatXOR0 = 14 # 1110
-    End = 15       # 1111
+    Int_p0 = 0      # 0xxx
+    Int_p1 = 1      # 0xxx
+    Int_p2 = 2      # 0xxx
+    Int_p3 = 3      # 0xxx
+    Int_m3 = 4      # 0xxx
+    Int_m2 = 5      # 0xxx
+    Int_m1 = 6      # 0xxx
+    Tag = 7         # 0111
+    VarIntP0 = 8    # 10sx
+    VarIntP1 = 9    # 10sx
+    VarIntM0 = 10   # 10sx
+    VarIntM1 = 11   # 10sx
+    FloatSteps = 12 # 1100
+    FloatXOR = 13   # 1101
+    FloatXOR0 = 14  # 1110
+    End = 15        # 1111
 
 
 class VarInt:
@@ -223,6 +223,47 @@ def _float_grid_shift(tolerance_prc):
 def _f32_of(x):
     """narrow to the nearest float32, widened back to double (the §6 wire value)."""
     return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+_FLOAT_COUNT4 = (1, 1, 2, 3, 4, 5, 6, 7)
+_FLOAT_CAPS = tuple(3 * (i + 1) + 4 * c for i, c in enumerate(_FLOAT_COUNT4))
+
+
+def _unit_exp2(bits):
+    """Exponent of the least significant set bit; None for +/-0."""
+    if bits == 0 or bits == (1 << 63):
+        return None
+    exponent = (bits >> 52) & 0x7FF
+    trail = _countr_zero(bits)
+    if exponent == 0:
+        return trail - 1074
+    return exponent - 1075 + trail
+
+
+def _snap(prediction, exponent):
+    """The prediction rounded to the 2^exponent grid; None when not finite."""
+    try:
+        scaled = math.ldexp(prediction, -exponent)
+        if not math.isfinite(scaled):
+            return None
+        return math.ldexp(math.floor(scaled + 0.5), exponent)
+    except OverflowError:
+        return None
+
+
+def _try_ldexp(value, exponent):
+    try:
+        return math.ldexp(value, exponent)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _float_class(bits):
+    """(count3b, count4b) for a payload of at most 52 bits; None otherwise."""
+    for k, capacity in enumerate(_FLOAT_CAPS):
+        if bits <= capacity:
+            return k + 1, _FLOAT_COUNT4[k]
+    return None
 
 
 def _countl_zero(x):
@@ -612,7 +653,7 @@ class Reader:
                     # an int token: the chain starts cold
                     mutate(Int65(), Int65())
                     chain_cold = True
-                elif tagv in (TagV.VarFloat0, TagV.VarFloat1):
+                elif tagv in (TagV.FloatSteps, TagV.FloatXOR):
                     self._prev_float = 0.0
                     self._prev2_float = 0.0
                     chain_cold = True
@@ -666,8 +707,9 @@ class Reader:
                 value._variant = _Variant.FLOAT
                 value._f64 = self._prev_float
                 return True
-            if tagv in (TagV.VarFloat0, TagV.VarFloat1):
-                bits = tagv & 0x1
+            if tagv in (TagV.FloatSteps, TagV.FloatXOR):
+                steps = tagv == TagV.FloatSteps
+                bits = 0
                 count3b = 0
                 while self._nibble_idx // 2 < self._size_B:
                     nbl = self._nibble()
@@ -675,31 +717,54 @@ class Reader:
                     bits = (bits << 3) | (nbl & 0x7)
                     if (nbl & 0x8) != 0:
                         continue
-                    count4b = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 4,
-                               7: 5, 8: 7, 9: 9}.get(count3b)
+                    count4b = {1: 1, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5,
+                               7: 6, 8: 7}.get(count3b)
                     if count4b is None:
                         return self._fail()
                     for _ in range(count4b):
                         if self._size_B <= self._nibble_idx // 2:
                             return self._fail()
                         bits = (bits << 4) | self._nibble()
-                    if count3b == 9:
-                        trail = _countr_zero(bits)
-                    else:
+                    if steps:
+                        capacity = 3 * count3b + 4 * count4b
+                        if count3b == 1 and count4b == 1 and bits == (1 << 6):
+                            raw = 0
+                            for _ in range(16):
+                                if self._size_B <= self._nibble_idx // 2:
+                                    return self._fail()
+                                raw = (raw << 4) | self._nibble()
+                            y = _bits_to_float(raw)
+                        else:
+                            anchor = _unit_exp2(_bits_of(self._prev_float))
+                            if anchor is None:
+                                return self._fail()
+                            P = 2.0 * self._prev_float - self._prev2_float
+                            snapped = _snap(P, anchor)
+                            if snapped is None:
+                                return self._fail()
+                            sign = (bits >> (capacity - 1)) & 0x1
+                            magnitude = bits & ((1 << (capacity - 1)) - 1)
+                            n = -magnitude if sign else magnitude
+                            y = snapped + _try_ldexp(n, anchor)
+                        self._prev2_float = self._prev_float
+                        self._prev_float = y
+                        value._variant = _Variant.FLOAT
+                        value._f64 = y
+                        return True
+                    if self._size_B <= self._nibble_idx // 2:
+                        return self._fail()
+                    t = self._nibble()
+                    if t == 0xF:
                         if self._size_B <= self._nibble_idx // 2:
                             return self._fail()
-                        t = self._nibble()
-                        if t == 0xF:
-                            if self._size_B <= self._nibble_idx // 2:
-                                return self._fail()
-                            hi = self._nibble()
-                            if self._size_B <= self._nibble_idx // 2:
-                                return self._fail()
-                            lo = self._nibble()
-                            trail = hi * 16 + lo
-                        else:
-                            trail = self._prev_trail_zeros + t - 7
-                        bits = (bits << trail) & UINT64_MAX
+                        hi = self._nibble()
+                        if self._size_B <= self._nibble_idx // 2:
+                            return self._fail()
+                        lo = self._nibble()
+                        trail = hi * 16 + lo
+                    else:
+                        trail = self._prev_trail_zeros + t - 7
+                    bits = (bits << trail) & UINT64_MAX
                     P = 2.0 * self._prev_float - self._prev2_float
                     y = _bits_to_float(_bits_of(P) ^ bits)
                     self._prev2_float = self._prev_float
@@ -1084,6 +1149,15 @@ class Writer:
             shift = (count4b - i - 1) * 4
             self._nibble((bits >> shift) & 0xF)
 
+    def _write_float_payload(self, value, count3b, count4b):
+        for i in range(count3b):
+            shift = (count3b - i - 1) * 3 + count4b * 4
+            var = 0x8 if i < count3b - 1 else 0x0
+            self._nibble(var | ((value >> shift) & 0x7))
+        for i in range(count4b):
+            shift = (count4b - i - 1) * 4
+            self._nibble((value >> shift) & 0xF)
+
     def _value_float(self, number):
         if math.isnan(number):
             self._nibble(TagV.Tag)
@@ -1101,57 +1175,82 @@ class Writer:
         if shift != 0:
             half = 1 << (shift - 1)
             q = _bits_to_float(((_bits_of(number) + half) >> shift) << shift)
+        qb = _bits_of(q)
         P = 2.0 * self._prev_float - self._prev2_float
-        x = _bits_of(q) ^ _bits_of(P)
+        x = qb ^ _bits_of(P)
         if x == 0:
             self._nibble(TagV.FloatXOR0)
             self._prev2_float = self._prev_float
             self._prev_float = P
             return
-        if _bits_of(q) == 0:
+        if qb == 0:
             self._nibble(TagV.Tag)
             self._nibble(Tag.FloatZero)
             self._prev2_float = self._prev_float
             self._prev_float = 0.0
             return
-        lead = _countl_zero(x)
+
         trail = _countr_zero(x)
-        mlen = 64 - lead - trail
-        if mlen >= 54:
-            self._nibble(TagV.VarFloat0 | ((x >> 63) & 0x1))
-            for i in range(9):
-                shift = (9 - i - 1) * 3 + 9 * 4
-                var = 0x8 if i < 8 else 0x0
-                self._nibble(var | ((x >> shift) & 0x7))
-            for i in range(9):
-                shift = (9 - i - 1) * 4
-                self._nibble((x >> shift) & 0xF)
+        mlen = 64 - _countl_zero(x) - trail
+        d = trail - self._prev_trail_zeros
+        xor_class = _float_class(mlen)
+        xor_cost = None
+        if xor_class is not None:
+            xor_cost = 1 + xor_class[0] + xor_class[1] \
+                + (1 if -7 <= d <= 7 else 3)
+
+        # The step count is a whole number of u-steps from the snapped
+        # prediction; it is sent only when the decoder reproduces q bit-exactly.
+        steps_n = None
+        steps_class = None
+        steps_cost = None
+        anchor = _unit_exp2(_bits_of(self._prev_float))
+        if anchor is not None and math.isfinite(P):
+            snapped = _snap(P, anchor)
+            if snapped is not None:
+                scaled = _try_ldexp(q - snapped, -anchor)
+                if math.isfinite(scaled):
+                    n = math.floor(scaled + 0.5) if scaled != 0.0 else 0
+                    if n == scaled and -(1 << 62) <= n < (1 << 62):
+                        n = int(n)
+                        if _bits_of(snapped + _try_ldexp(n, anchor)) == qb:
+                            steps_n = n
+                            steps_class = _float_class(
+                                1 + abs(n).bit_length() if n else 1)
+                            if steps_class is not None:
+                                steps_cost = 1 + steps_class[0] \
+                                    + steps_class[1]
+
+        if xor_cost is not None and xor_cost <= 19 \
+                and (steps_cost is None or xor_cost <= steps_cost):
+            self._nibble(TagV.FloatXOR)
+            self._write_float_payload(x >> trail, *xor_class)
+            if -7 <= d <= 7:
+                self._nibble(d + 7)
+            else:
+                self._nibble(0xF)
+                self._nibble((trail >> 4) & 0xF)
+                self._nibble(trail & 0xF)
             self._prev2_float = self._prev_float
             self._prev_float = q
             self._prev_trail_zeros = trail
             return
-        mlens = (8, 11, 18, 21, 28, 35, 42, 53)
-        count4bs = (1, 1, 2, 2, 3, 4, 5, 7)
-        k = 0
-        while mlens[k] < mlen:
-            k += 1
-        count3b, count4b = k + 1, count4bs[k]
-        v = x >> trail
-        self._nibble(TagV.VarFloat0 | ((v >> (mlens[k] - 1)) & 0x1))
-        for i in range(count3b):
-            shift = (count3b - i - 1) * 3 + count4b * 4
-            var = 0x8 if i < count3b - 1 else 0x0
-            self._nibble(var | ((v >> shift) & 0x7))
-        for i in range(count4b):
-            shift = (count4b - i - 1) * 4
-            self._nibble((v >> shift) & 0xF)
-        d = trail - self._prev_trail_zeros
-        if -7 <= d <= 7:
-            self._nibble(d + 7)
-        else:
-            self._nibble(0xF)
-            self._nibble((trail >> 4) & 0xF)
-            self._nibble(trail & 0xF)
+        if steps_cost is not None and steps_cost <= 19:
+            count3b, count4b = steps_class
+            capacity = 3 * count3b + 4 * count4b
+            magnitude = abs(steps_n)
+            payload = (magnitude & ((1 << (capacity - 1)) - 1)) \
+                | ((1 if steps_n < 0 else 0) << (capacity - 1))
+            self._nibble(TagV.FloatSteps)
+            self._write_float_payload(payload, count3b, count4b)
+            self._prev2_float = self._prev_float
+            self._prev_float = q
+            return
+        # Neither prediction mode fits: an absolute 64-bit value behind the
+        # reserved steps payload (sign 1, magnitude 0).
+        self._nibble(TagV.FloatSteps)
+        self._write_float_payload(1 << 6, 1, 1)
+        for i in range(16):
+            self._nibble((qb >> (60 - i * 4)) & 0xF)
         self._prev2_float = self._prev_float
         self._prev_float = q
-        self._prev_trail_zeros = trail

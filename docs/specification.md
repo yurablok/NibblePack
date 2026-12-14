@@ -8,8 +8,10 @@
   key/value pairs are read until `End`.
 - **Strings** are `NUL`-terminated and zero-copy.
 - **Bytes** are length-prefixed and also zero-copy.
-- **Integers** are delta-coded and lossless. **Floats** are delta-coded and
-  lossy by default (`tolerance = 0.01 %`); `tolerance = 0` makes them lossless too.
+- **Integers** are delta-coded and lossless. **Floats** are quantized first
+  (lossy by default, `tolerance = 0.01 %`; `tolerance = 0` makes them
+  lossless), then second-order predicted and coded per value with a bitwise
+  XOR against the prediction or a whole number of grid steps from it.
 - The int chain and the float chain are **separate** second-order predictors;
   each has a single global base for the whole top-level value.
 - Multi-bit fields (varint payloads, trail bytes) are big-endian.
@@ -20,7 +22,7 @@
 stream     := Version? Tag                 ; one top-level value
 element    := TagV                         ; inside containers
 special    := TagV::Tag Tag                ; False .. IntZero
-chain-special := TagV::Tag Tag::ResetTo TagR   ; three nibbles: E, D, TagR
+chain-special := TagV::Tag Tag::ResetTo TagR   ; three nibbles: 7, D, TagR
 Version    := Tag::Version nibble          ; container version 0..15 (§3)
 container  := (TagV::Tag)? (Array | Map) element* TagV::End
 ```
@@ -73,7 +75,8 @@ like a delta with the value 0 (§5).
 0110  /
 0111  Tag               a nested Tag nibble follows
 10sx  VarInt            int delta (absolute after a reset), s = sign, x = payload top bit
-110z  VarFloat          float: XOR != 0, mantissa + trailing zeros (§6)
+1100  FloatSteps        float: grid steps, sign + |n| (§6)
+1101  FloatXOR          float: XOR != 0, payload + trailing zeros (§6)
 1110  FloatXOR0         float: value == prediction (XOR == 0)
 1111  End               end of container
 ```
@@ -138,47 +141,118 @@ Used when the delta is impossible or more expensive than the absolute (`nibblesC
 ## 6. Float encoding
 
 The float chain keeps `p1`, `p2` (doubles) and the previous trailing-zeros
-count. The prediction and the delta:
+count. The prediction is
 
 ```
 P = 2*p1 - p2
-x = bits(q) XOR bits(P)        ; raw IEEE bits of the quantized value
+```
+
+Every finite value is first quantized (§6.5), then written in one of two
+modes:
+
+- **FloatXOR** (`1101`) — the Gorilla-style XOR of the value and the
+  prediction, with the trailing zeros stripped;
+- **FloatSteps** (`1100`) — a whole number of `u`-steps (see §6.2) from
+  the snapped prediction.
+
+`FloatXOR0` (`1110`) is the zero-XOR token. Both modes share the same class
+ladder; the low bit of the float tag selects the mode, so the payload has no
+hidden bit.
+
+Special values do not touch the float chain:
+
+- NaN, `+Inf`, `-Inf` => the corresponding `Tag` token;
+- `q == +0.0` => `TagV::Tag` + `Tag::FloatZero`; the chain pushes zero;
+- a pending `Tag::ResetToValue` before a float clears `p1`/`p2`; the next
+  value cannot use FloatSteps because `p1` has no step (`p1 = ±0`).
+
+### 6.1. FloatXOR (1101)
+
+```
+x = bits(q) XOR bits(P)
 ```
 
 - `x == 0` => **FloatXOR0** (`1110`): the value equals the prediction; the
-  chain pushes `P`. No field follows.
-- `q == 0` => `TagV::Tag` + `Tag::FloatZero`: decodes +0.0 and pushes
-  zero into the chain (`p2 <- p1`, `p1 <- 0`).
-- otherwise => **VarFloat** (`110x`):
-  - `lead = countl_zero(x)`, `trail = countr_zero(x)`,
-    `mlen = 64 - lead - trail` (the meaningful length of the XOR delta);
-  - the payload is `v = x >> trail` (the bits above the trailing zeros,
-    leading 1 included); the 3-bit groups and 4-bit nibbles (§7) the remaining
-    `cap-1` bits, zero-padded at the top to the class size (§6 Classes);
-  - then the **trailing-zeros nibble(s)**: `d = trail - prevTrail`; if
+  chain pushes `P`. No payload follows.
+- otherwise:
+  - `trail = countr_zero(x)`, `mlen = 64 - countl_zero(x) - trail`;
+  - the payload is `v = x >> trail` (the leading 1 included), written in the
+    class field below and zero-padded at the top to the class size;
+  - then the trailing-zeros nibble(s): `d = trail - prevTrail`; if
     `-7 <= d <= 7` a single nibble `d + 7`; otherwise the escape `1111` plus
-    an **absolute 8-bit trail** (`hi`, `lo` nibbles);
+    an absolute 8-bit trail (`hi`, `lo`);
   - the chain pushes `q` and stores `trail` as the new reference.
 
-### Classes
+### 6.2. FloatSteps (1100)
 
-| mlen range | class    | pattern                                            | nibbles | bytes |
-|------------|----------|----------------------------------------------------|---------|-------|
-| 1..8       | float8   | `110x` `0xxx` `xxxx` + trail                       | 4       | 2     |
-| 9..11      | float11  | `110x` `1xxx` `0xxx` `xxxx` + trail                | 5       | 2.5   |
-| 12..18     | float18  | `110x` `1xxx`*2 `0xxx` `xxxx`*2 + trail            | 7       | 3.5   |
-| 19..21     | float21  | `110x` `1xxx`*3 `0xxx` `xxxx`*2 + trail            | 8       | 4     |
-| 22..28     | float28  | `110x` `1xxx`*4 `0xxx` `xxxx`*3 + trail            | 10      | 5     |
-| 29..35     | float35  | `110x` `1xxx`*5 `0xxx` `xxxx`*4 + trail            | 12      | 6     |
-| 36..42     | float42  | `110x` `1xxx`*6 `0xxx` `xxxx`*5 + trail            | 14      | 7     |
-| 43..53     | float53  | `110x` `1xxx`*7 `0xxx` `xxxx`*7 + trail            | 17      | 8.5   |
-| 54..64     | float64  | `110x` `1xxx`*8 `0xxx` `xxxx`*9 (raw x, no trail)  | 19      | 9.5   |
+```
+e  = unit_exp(p1)          // exponent of the least significant set bit of p1
+u  = 2^e                   // the step: largest power of two dividing p1
+P' = floor(P / u + 0.5) * u
+n  = (q - P') / u
+```
+
+`u` is the step of the ruler set by `p1`: the least significant set bit of
+`p1`, i.e. the largest power of two that divides it (for example, `p1 = 1.5`
+gives `u = 0.5`; `p1 = 1.25` gives `u = 0.25`). The same rule applies to
+normals and subnormals; `p1 = ±0` has no step and disables the mode. The
+decoder already knows `p1`, so `u` is never transmitted. `P'` is the
+prediction rounded to that step and `n` is the whole number of steps from
+`P'` to `q`.
+
+The record payload is `sign + |n|`: the sign is the top bit of the class
+field, the magnitude is right-aligned in the remaining bits. No exponent is
+transmitted: the decoder reconstructs `q = P' + n*u`, and the exponent of
+`q` follows from that sum. When `P'` and `q` share a binade and `u` is the
+grid step, `n` is a delta of the significand; at a coarser `u` it is a delta
+in grid steps. There is no trail field.
+
+The encoder sends FloatSteps only when `P' + n*u == q` **bit-exactly**;
+otherwise the value falls back to FloatXOR or the absolute escape. `n = 0`
+is allowed and uses the positive sign.
+
+The chain pushes `q`; `prevTrail` is unchanged.
+
+### 6.3. Absolute escape
+
+The smallest FloatSteps class (one 3-bit group and one nibble) with the
+reserved payload `sign = 1, |n| = 0` — `1100 0100 0000` — is followed by 16
+nibbles of the raw 64-bit `q` (big-endian). It is used when neither mode can
+represent the payload (more than 52 payload bits). The chain pushes `q`;
+`prevTrail` is unchanged.
+
+### 6.4. Classes
+
+Both modes use the same class ladder. A record is the tag `110x` (`x = 0`
+FloatSteps, `x = 1` FloatXOR), then `1xxx` groups (all but the last), one
+`0xxx` group (the last), then `xxxx` payload nibbles; `1xxx`*n means the group
+repeated n times. The payload is written MSB-first and zero-padded at the top
+to the class size. The smallest class that fits the payload is used.
+
+| payload bits | pattern                              | nibbles |
+|--------------|--------------------------------------|---------|
+| 1..7         | `110x` `0xxx` `xxxx`                 | 3       |
+| 8..10        | `110x` `1xxx` `0xxx` `xxxx`          | 4       |
+| 11..17       | `110x` `1xxx`*2 `0xxx` `xxxx`*2      | 6       |
+| 18..24       | `110x` `1xxx`*3 `0xxx` `xxxx`*3      | 8       |
+| 25..31       | `110x` `1xxx`*4 `0xxx` `xxxx`*4      | 10      |
+| 32..38       | `110x` `1xxx`*5 `0xxx` `xxxx`*5      | 12      |
+| 39..45       | `110x` `1xxx`*6 `0xxx` `xxxx`*6      | 14      |
+| 46..52       | `110x` `1xxx`*7 `0xxx` `xxxx`*7      | 16      |
+
+The nibble count is the tag plus the groups plus the payload nibbles. A
+FloatXOR record adds the trailing-zeros nibble(s) after the payload; a
+FloatSteps record has no trail field. Payloads that need more than 52 bits
+use the absolute escape.
 
 trail (the count of trailing zeros of the XOR delta):
 - `1111` `xxxx` `xxxx` => the escape + the absolute 8-bit trail (hi, lo)
 - `xxxx` => `d = trail - prevTrail` in -7..+7: the nibble is `d + 7`
 
-### Tolerance => k (the quantization grid)
+`prevTrail` starts at 0 and is updated only by FloatXOR records; FloatXOR0,
+FloatZero, FloatSteps and the absolute escape leave it unchanged.
+
+### 6.5. Tolerance => k (the quantization grid)
 
 `tolerance` is a fraction of the value (`0` = lossless; the default is
 `0.0001 | 0.01 %`). The writer quantizes to the nearest point of the
@@ -189,12 +263,14 @@ k = ceil(-log2(tolerance)), capped to [1, 53]
 computed straight from the IEEE exponent field (`1023 - exp`, subnormals and
 out-of-range tolerances clamp to the caps: `tolerance <= 0` or NaN => lossless,
 `+inf` => 1 = the coarsest grid, `-inf` => 53 = lossless).
-The quantization rounds the raw bits half-up to multiples of `2^(53-k)`:
+The quantization rounds the raw bits half-up to multiples of `2^shift`,
+where `shift = 53 - k` (`shift = 0` is the identity):
 ```c
-q = ((bits(number) + (1 << (53-k-1))) >> (53-k)) << (53-k)
+q = ((bits(number) + (1 << (shift-1))) >> shift) << shift
 ```
 which preserves the sign and guarantees `|q - y| <= tolerance * |y|` per
-sample (the drift budget).
+sample (the drift budget). FloatXOR, FloatSteps and the absolute escape
+encode the quantized `q` exactly; the only loss is this quantization.
 
 ## 7. String and bytes layout
 
@@ -211,78 +287,103 @@ or an absolute after a reset — the value chain is not touched.
 
 ## 8. Examples
 
-### `[0, 1, -1, 0]` => `10 15 3F`
+### `[0, 1, -1, 0]` => `10 14 3F`
 
 ```cpp
 0001  Tag::Array
 0000  TagV::Int_p0   delta = 0 (cold chain: base = 0)
 0001  TagV::Int_p1   delta = 1 - 0 = +1
-0101  TagV::Int_m3   delta = -1 - 2 = -3                    (base was 2*1-0)
+0100  TagV::Int_m3   delta = -1 - 2 = -3                    (base was 2*1-0)
 0011  TagV::Int_p3   delta = 0 - (-3) = +3                  (base was 2*(-1)-1)
 1111  Tag::End
 ```
 
-### `[1.0, -1.0, 0.0]` => `1D F7 FF 34 D8 97 FF 7E BF`
+### `[1.0, -1.0, 0.0]` => `1D F7 FF 34 C4 37 BF`
 
 ```cpp
-0001  Tag::Array
-1101  VarFloat1, x = bits(1.0) XOR bits(0) = 0x3FF0.., mlen = 10 => class (2,1)
-1111 0111 1111  v = 0x3FF (bits above trail=52), zero-padded to 10 bits
-1111 0011 0100  trail = 52: |d| > 7 => escape 1111 + absolute 0x34 = 52
-1101  VarFloat1, x = bits(-1.0) XOR bits(2.0) = 0xFFF0.., mlen = 12 => (3,2)
-1000 1001 0111 1111 1111  v = 0xFFF
-0111  trail: d = 52 - 52 = 0 => nibble 0 + 7
-1110  TagV::Tag
-1011  Tag::FloatZero         (q = 0.0; pushes 0 into the chain)
-1111  Tag::End
+0001        Tag::Array
+1101        FloatXOR, x = bits(1.0) XOR bits(0) = 0x3FF0.., mlen = 10 => class (2,1)
+1111        group: 0b111 (continuation)
+0111        group: 0b111 (last)
+1111        payload nibble: 0b1111; payload = 0x3FF (10 bits)
+1111        trail escape
+0011        high nibble = 3
+0100        low nibble = 4 -> trail = 0x34 = 52
+1100        FloatSteps; P = 2.0, u = 1 (from p1 = 1.0), P' = 2.0, n = -3
+0100        group: sign = 1, magnitude high bits 00 (last group)
+0011        payload nibble: magnitude = 3 -> q = 2.0 - 3*1 = -1.0
+0111        TagV::Tag
+1011        Tag::FloatZero -> q = 0.0
+1111        TagV::End
 ```
 
-### `[INT32_MIN, 0]` => `1E D0 EC FF`
+`1.0` is an ordinary FloatXOR record: the payload is 10 bits (`0x3FF`) and
+the trail is sent as an escape because `52 - 0 > 7`. `-1.0` is cheaper as a
+steps: the prediction is `2.0`, the step from `p1 = 1.0` is `u = 1`, and
+`n = -3` fits in the 7-bit class. `0.0` is the FloatZero token.
+
+### `[-1.0000000000000002]` (lossless) => `1C 40 BF F0 00 00 00 00 00 01 FF`
+
+```cpp
+0001        Tag::Array
+1100        FloatSteps
+0100 0000   reserved payload: sign = 1, |n| = 0
+1011 1111 1111 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0001   raw bits of -1.0000000000000002
+1111        TagV::End
+1111        Tag::End (padding to a byte boundary)
+```
+
+The first value has no `u` step yet (`p1 = 0`), and its XOR needs all 64 bits
+(the sign bit is set and `trail = 0`), so both prediction modes are
+unavailable. The absolute escape carries the raw bits.
+
+### `[INT32_MIN, 0]` => `17 D0 7C FF`
 
 ```cpp
 0001  Tag::Array
-1110  TagV::Tag
+0111  TagV::Tag
 1101  Tag::ResetTo
-0000  TagR::ResetToInt32Min   (4 nibbles beat the 20-nibble absolute)
-1110  TagV::Tag
+0000  TagR::ResetToInt32Min   (the reset token is cheaper than the absolute)
+0111  TagV::Tag
 1100  Tag::IntZero            (delta would cost 14 nibbles, the token is 2)
-1111  Tag::End
+1111  TagV::End
+1111  Tag::End (padding)
 ```
 
-### `["hi", <12 34 56>]` => `1E 30 68 69 00 E4 30 12 34 56 FF`
+### `["hi", <12 34 56>]` => `17 30 68 69 00 74 30 12 34 56 FF`
 
 ```cpp
 0001         Tag::Array
-1110 0011    TagV::Tag + Tag::String
+0111 0011    TagV::Tag + Tag::String
 0000         align nibble
 0110 1000    'h'
 0110 1001    'i'
 0000 0000    '\0'
-1110 0100    TagV::Tag + Tag::Bytes
+0111 0100    TagV::Tag + Tag::Bytes
 0011         size = 3 (cold-chain delta, Int_p3)
 0000         align nibble
 0001 0010    0x12
 0011 0100    0x34
 0101 0110    0x56
 1111         TagV::End
-1111         align nibble
+1111         Tag::End (padding)
 ```
 
-### `{"a": 1, 2: "b"}` => `2E 30 61 00 10 E3 62 00 FF`
+### `{"a": 1, 2: "b"}` => `27 30 61 00 10 73 62 00 FF`
 
 ```cpp
 0010         Tag::Map
-1110 0011    TagV::Tag + Tag::String      key "a"
+0111 0011    TagV::Tag + Tag::String      key "a"
 0000         align nibble
 0110 0001    'a'
 0000 0000    '\0'
 0001         TagV::Int_p1                 value 1 (cold-chain delta +1)
 0000         TagV::Int_p0                 key 2 (base = 2*1 - 0 = 2, delta = 0)
-1110 0011    TagV::Tag + Tag::String      value "b"
+0111 0011    TagV::Tag + Tag::String      value "b"
 0110 0010    'b'
 0000 0000    '\0'
 1111         TagV::End
-1111         align nibble
+1111         Tag::End (padding)
 ```
 
 ## 9. Robustness contract
@@ -291,7 +392,12 @@ or an absolute after a reset — the value chain is not touched.
   (container ends, varint fields, trail bytes); a truncated stream simply
   ends the parse.
 - The alignment nibble must be `0`; otherwise the parse stops.
-- Unknown nibble values stop the parse (an assert fires in debug builds).
+- Unknown nibble values stop the parse (an assert fires in debug builds).  
   TODO: Error handling.
-- Int deltas are exact; float drift is bounded by `tolerance * |value|` per
-  sample.
+- A float class is valid only for the 8 patterns in §6.4 (at most `1xxx`*7);
+  a FloatSteps record with no `u` step (p1 = ±0) or a non-finite snapped
+  prediction stops the parse.
+- Int deltas are exact. FloatXOR and the absolute escape are bit-exact;
+  FloatSteps is accepted only with a bit-exact reconstruction. The only
+  float loss is the optional tolerance quantization, bounded by
+  `tolerance * |value|` per sample.
