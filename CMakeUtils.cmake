@@ -2,7 +2,12 @@
 # https://github.com/yurablok/cmake-cpp-template
 #
 # History:
-# v0.19.1   2026-Nov-26    Added `fileWriteChanges`.
+# v0.20     2026-Dec-14    `init_project` must be called before the main `project()`.
+#                          Set CMP0091 to NEW, the MSVC /MD flag is CMP0091-aware.
+#                          Separate /fsanitize per item for MSVC.
+#                          Added `check_file_arch`.
+# v0.19.2   2026-Dec-03    Fixed `add_metainfo` (`CMAKE_MATCH__` & `MODULE_LIBRARY`).
+# v0.19.1   2026-Nov-26    Added `file_write_changes`.
 #                          Fixed `.clangd` compilation database path.
 # v0.19     2026-Sep-20    Added `sanitize` support (GCC, Clang, MSVC; but no ClangCL yet).
 #                          Added macOS `.app` bundle (Info.plist) generation in `add_metainfo`.
@@ -29,7 +34,7 @@
 # v0.2      2022-Dec-24    Added support for Windows ARM64.
 # v0.1      2022-Oct-18    First release.
 if("${RUN}" STREQUAL "")
-    message("----- CMakeUtils v0.19.1 -----")
+    message("----- CMakeUtils v0.20 -----")
 endif()
 
 # Include this file before the main `project(...)`
@@ -41,7 +46,7 @@ endif()
 #  ██ ██  ██ ██ ██    ██        ██      ██   ██ ██    ██ ██   ██ ██      ██         ██
 #  ██ ██   ████ ██    ██        ██      ██   ██  ██████   █████  ███████  ██████    ██
 #
-# Call it after the main `project(...)` and before any `add_subdirectory(...)`
+# Call it before the main `project(...)` and before any `add_subdirectory(...)`
 # Example:
 #   init_project("client --ip=localhost" "server")
 function(init_project)
@@ -50,10 +55,34 @@ function(init_project)
         return()
     endif()
 
+    if(NOT "${PROJECT_NAME}" STREQUAL "" AND NOT "${PROJECT_NAME}" STREQUAL "Project")
+        message(FATAL_ERROR "init_project() must be called before any project()")
+    endif()
+
     cmake_parse_arguments(arg "" "" "" "${ARGN}")
     if(NOT DEFINED arg_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "At least one target must be specified.")
     endif()
+
+    if(POLICY CMP0091)
+        #NOTE: An explicit OLD must be set before INCLUDING CMakeUtils.cmake
+        #      (or via CMAKE_POLICY_DEFAULT_CMP0091); otherwise NEW is used.
+        cmake_policy(GET CMP0091 _cmp0091)
+        if("${_cmp0091}" STREQUAL "")
+            if("${CMAKE_POLICY_DEFAULT_CMP0091}" STREQUAL "OLD")
+                set(_cmp0091 "OLD")
+            else()
+                set(_cmp0091 "NEW")
+            endif()
+            cmake_policy(SET CMP0091 ${_cmp0091})
+        endif()
+    endif()
+
+    cmake_policy(SET CMP0069 NEW) # INTERPROCEDURAL_OPTIMIZATION
+    #NOTE: NEW as default for subprojects declaring an older version.
+    set(CMAKE_POLICY_DEFAULT_CMP0069 NEW PARENT_SCOPE)
+
+    project(Project CXX)
 
     # x86, i386, i486, i586, i686       => x32
     # x86_64, AMD64, x86-64-S           => x64, x64v3, ...
@@ -133,14 +162,12 @@ function(init_project)
         #NOTE: clangd linter config
         if(CMAKE_GENERATOR MATCHES "Makefiles|Ninja")
             file(RELATIVE_PATH clangdCompilationDatabase "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
-            fileWriteChanges("${CMAKE_SOURCE_DIR}/.clangd"
+            file_write_changes("${CMAKE_SOURCE_DIR}/.clangd"
                 "CompileFlags:\n  CompilationDatabase: \"${clangdCompilationDatabase}\"\n")
             set(CMAKE_EXPORT_COMPILE_COMMANDS ON PARENT_SCOPE)
         endif()
     endif()
 
-    cmake_policy(SET CMP0069 NEW)
-    set(CMAKE_POLICY_DEFAULT_CMP0069 NEW PARENT_SCOPE)
     if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
         #NOTE: Link-Time Global Optimization
         set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
@@ -171,7 +198,16 @@ function(init_project)
                     )
                 endif()
             else()
-                add_compile_options(/fsanitize=${sanitize})
+                string(REPLACE "," ";" sanitizeList "${sanitize}")
+                foreach(sanitizeItem IN LISTS sanitizeList)
+                    if(sanitizeItem STREQUAL "use-after-return")
+                        # Needs ASAN_OPTIONS=detect_stack_use_after_return=1
+                        # But the 19.52 toolset ignores it with D9002
+                        add_compile_options(/fsanitize-address-use-after-return)
+                    else()
+                        add_compile_options(/fsanitize=${sanitizeItem})
+                    endif()
+                endforeach()
                 #add_link_options(/fsanitize=${sanitize})
             endif()
             add_compile_options(
@@ -208,22 +244,39 @@ function(init_project)
             endif()
         endif()
 
-        if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug" AND "${sanitize}" STREQUAL "")
-            add_compile_options(
-                /JMC # Just My Code Debugging
-            )
-            add_link_options(
-                /INCREMENTAL # For Edit and Continue
-            )
+        if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
+            if("${sanitize}" STREQUAL "")
+                add_compile_options(
+                    /JMC # Just My Code Debugging
+                )
+                add_link_options(
+                    /INCREMENTAL # For Edit and Continue
+                )
+            else()
+                foreach(linkerFlags IN ITEMS
+                        CMAKE_EXE_LINKER_FLAGS_DEBUG
+                        CMAKE_SHARED_LINKER_FLAGS_DEBUG
+                        CMAKE_MODULE_LINKER_FLAGS_DEBUG)
+                    # ASan metadata is incompatible with incremental linking
+                    set(${linkerFlags} "${${linkerFlags}} /INCREMENTAL:NO" PARENT_SCOPE)
+                endforeach()
+            endif()
         endif()
 
         #set(CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG")
 
+        # CMP0091 NEW selects the runtime with the MSVC_RUNTIME_LIBRARY property,
+        # so the legacy /MD flag is added only for the OLD behavior.
+        if("${_cmp0091}" STREQUAL "NEW")
+            set(msvc_runtime "")
+        else()
+            set(msvc_runtime "/MD ")
+        endif()
         # The /Zi option produces a separate PDB file that contains all the symbolic
         # debugging information for use with the debugger. The debugging information
         # isn't included in the object files and executable, which makes them much smaller.
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "/MD /Zi /O2 /Ob2 /DNDEBUG" PARENT_SCOPE)
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/MD /Zi /O2 /Ob2 /DNDEBUG" PARENT_SCOPE)
+        set(CMAKE_C_FLAGS_RELWITHDEBINFO "${msvc_runtime}/Zi /O2 /Ob2 /DNDEBUG" PARENT_SCOPE)
+        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${msvc_runtime}/Zi /O2 /Ob2 /DNDEBUG" PARENT_SCOPE)
 
         set(CMAKE_CXX_STANDARD_EXPERIMENTAL 26)
         foreach(v 26 23 20 17 14 11)
@@ -557,27 +610,32 @@ function(add_metainfo targetName)
     endif()
 
     string(REGEX MATCH "([0-9]+)\\.?([0-9]+)?\\.?([0-9]+)?\\.?([0-9]+)?-?([-0-9a-zA-Z]+)?" result ${arg_VERSION})
-    if("${CMAKE_MATCH_1}" STREQUAL "")
-        set(CMAKE_MATCH_1 "0")
+    set(vMajor "${CMAKE_MATCH_1}")
+    set(vMinor "${CMAKE_MATCH_2}")
+    set(vPatch "${CMAKE_MATCH_3}")
+    set(vBuild "${CMAKE_MATCH_4}")
+    set(vQualifier "${CMAKE_MATCH_5}")
+    if("${vMajor}" STREQUAL "")
+        set(vMajor "0")
     endif()
-    if("${CMAKE_MATCH_2}" STREQUAL "")
-        set(CMAKE_MATCH_2 "0")
+    if("${vMinor}" STREQUAL "")
+        set(vMinor "0")
     endif()
-    if("${CMAKE_MATCH_3}" STREQUAL "")
-        set(CMAKE_MATCH_3 "0")
+    if("${vPatch}" STREQUAL "")
+        set(vPatch "0")
     endif()
-    if("${CMAKE_MATCH_4}" STREQUAL "")
-        set(CMAKE_MATCH_4 "0")
+    if("${vBuild}" STREQUAL "")
+        set(vBuild "0")
     endif()
 
     get_target_property(targetType ${targetName} TYPE)
     if("${targetType}" STREQUAL "EXECUTABLE")
-    elseif("${targetType}" STREQUAL "SHARED_LIBRARY")
+    elseif("${targetType}" MATCHES "SHARED_LIBRARY|MODULE_LIBRARY")
         if(NOT "${arg_ICON}" STREQUAL "")
             message(FATAL_ERROR "add_metainfo: ${targetName} is a library and can't has an icon")
         endif()
     else()
-        message(FATAL_ERROR "add_metainfo: ${targetName} must be EXECUTABLE or SHARED_LIBRARY")
+        message(FATAL_ERROR "add_metainfo: ${targetName} must be EXECUTABLE or SHARED_LIBRARY or MODULE_LIBRARY")
     endif()
 
     get_target_property(targetSources ${targetName} SOURCES)
@@ -675,19 +733,19 @@ const char* ${targetName}_Version() {
     return \"${arg_VERSION}\";
 }
 uint16_t ${targetName}_VersionMajor() {
-    return ${CMAKE_MATCH_1};
+    return ${vMajor};
 }
 uint16_t ${targetName}_VersionMinor() {
-    return ${CMAKE_MATCH_2};
+    return ${vMinor};
 }
 uint16_t ${targetName}_VersionPatch() {
-    return ${CMAKE_MATCH_3};
+    return ${vPatch};
 }
 uint16_t ${targetName}_VersionBuild() {
-    return ${CMAKE_MATCH_4};
+    return ${vBuild};
 }
 const char* ${targetName}_VersionQualifier() {
-    return \"${CMAKE_MATCH_5}\";
+    return \"${vQualifier}\";
 }
 ")
     set(hPath "${CMAKE_CURRENT_BINARY_DIR}/${targetName}.metainfo.h")
@@ -715,25 +773,25 @@ uint16_t ${targetName}_VersionBuild();
 const char* ${targetName}_VersionQualifier();
 ")
 
-    if(${CMAKE_MATCH_1} LESS_EQUAL 0xFF AND ${CMAKE_MATCH_2} LESS_EQUAL 0xFF
-            AND ${CMAKE_MATCH_3} LESS_EQUAL 0xFF AND ${CMAKE_MATCH_4} LESS_EQUAL 0xFF)
+    if(${vMajor} LESS_EQUAL 0xFF AND ${vMinor} LESS_EQUAL 0xFF
+            AND ${vPatch} LESS_EQUAL 0xFF AND ${vBuild} LESS_EQUAL 0xFF)
         set(h
 "${h}uint32_t ${targetName}_VersionU32();
 ")
         set(c
 "${c}uint32_t ${targetName}_VersionU32() {
-    return (UINT32_C(${CMAKE_MATCH_1}) << 24) | (UINT32_C(${CMAKE_MATCH_2}) << 16) | (UINT32_C(${CMAKE_MATCH_3}) << 8) | (UINT32_C(${CMAKE_MATCH_4}));
+    return (UINT32_C(${vMajor}) << 24) | (UINT32_C(${vMinor}) << 16) | (UINT32_C(${vPatch}) << 8) | (UINT32_C(${vBuild}));
 }
 ")
     endif()
-    if(${CMAKE_MATCH_1} LESS_EQUAL 0xFFFF AND ${CMAKE_MATCH_2} LESS_EQUAL 0xFFFF
-            AND ${CMAKE_MATCH_3} LESS_EQUAL 0xFFFF AND ${CMAKE_MATCH_4} LESS_EQUAL 0xFFFF)
+    if(${vMajor} LESS_EQUAL 0xFFFF AND ${vMinor} LESS_EQUAL 0xFFFF
+            AND ${vPatch} LESS_EQUAL 0xFFFF AND ${vBuild} LESS_EQUAL 0xFFFF)
         set(h
 "${h}uint64_t ${targetName}_VersionU64();
 ")
         set(c
 "${c}uint64_t ${targetName}_VersionU64() {
-    return (UINT64_C(${CMAKE_MATCH_1}) << 48) | (UINT64_C(${CMAKE_MATCH_2}) << 32) | (UINT64_C(${CMAKE_MATCH_3}) << 16) | (UINT64_C(${CMAKE_MATCH_4}));
+    return (UINT64_C(${vMajor}) << 48) | (UINT64_C(${vMinor}) << 32) | (UINT64_C(${vPatch}) << 16) | (UINT64_C(${vBuild}));
 }
 ")
     endif()
@@ -770,7 +828,7 @@ const char* ${targetName}_VersionQualifier();
 "#include <windows.h>
 ${icon}
 VS_VERSION_INFO VERSIONINFO
-    FILEVERSION ${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},${CMAKE_MATCH_4}
+    FILEVERSION ${vMajor},${vMinor},${vPatch},${vBuild}
     FILEFLAGSMASK 0xFFL
 # ifdef NDEBUG
     FILEFLAGS 0
@@ -1275,8 +1333,8 @@ function(dump_syms_and_strip targetName) # toPath
     endforeach()
 
     get_target_property(targetType ${targetName} TYPE)
-    if(NOT "${targetType}" MATCHES "(EXECUTABLE|SHARED_LIBRARY)")
-        message(FATAL_ERROR "dump_syms_and_strip: \"${targetName}\" must be EXECUTABLE or SHARED_LIBRARY")
+    if(NOT "${targetType}" MATCHES "(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)")
+        message(FATAL_ERROR "dump_syms_and_strip: \"${targetName}\" must be EXECUTABLE or SHARED_LIBRARY or MODULE_LIBRARY")
     endif()
     get_target_property(wasTheCopyBefore ${targetName} copy_release_binary)
     if(wasTheCopyBefore)
@@ -1509,6 +1567,12 @@ function(__crutch_for_msvs_bug_with_merges)
 endfunction(__crutch_for_msvs_bug_with_merges)
 
 
+#  ██████  ████████ ██   ██ ███████ ██████      ██    ██ ████████ ██ ██      ██ ████████ ███████ ███████
+# ██    ██    ██    ██   ██ ██      ██   ██     ██    ██    ██    ██ ██      ██    ██    ██      ██
+# ██    ██    ██    ███████ █████   ██████      ██    ██    ██    ██ ██      ██    ██    █████   ███████
+# ██    ██    ██    ██   ██ ██      ██   ██     ██    ██    ██    ██ ██      ██    ██    ██           ██
+#  ██████     ██    ██   ██ ███████ ██   ██      ██████     ██    ██ ███████ ██    ██    ███████ ███████
+
 # param      targetName             Target name.
 # param[out] targetOutputName       Target output file name without an extension.
 # param[out] targetOutputExtension  Target output file extension ("", ".so", ".exe", ".dll", ...).
@@ -1710,19 +1774,72 @@ endfunction(copy_release_binary)
 # @param content  Content generated during the configure.
 # @note           Writes the file only when it does not exist or when the hash
 #                 of the generated content differs from the cached hash
-function(fileWriteChanges path content)
+function(file_write_changes path content)
     string(SHA256 contentHash "${content}")
     string(MD5 pathMd5 "${path}")
     string(SUBSTRING "${pathMd5}" 0 8 pathHash)
     string(MAKE_C_IDENTIFIER "${path}" pathId)
-    set(hashVar "fileWriteChanges_${pathId}_${pathHash}")
+    set(hashVar "file_write_changes_${pathId}_${pathHash}")
     if(EXISTS "${path}" AND "${${hashVar}}" STREQUAL "${contentHash}")
         return()
     endif()
     file(WRITE "${path}" "${content}")
     set(${hashVar} "${contentHash}" CACHE INTERNAL "")
     message("Write ${path}")
-endfunction(fileWriteChanges)
+endfunction(file_write_changes)
+
+
+# @param      path  Path to the executable to inspect.
+# @param[out] arch  The file architecture ("", "arm64", "x64", "arm32", "x32")
+function(check_file_arch path arch)
+    set(fileArch "")
+    file(READ "${path}" head HEX LIMIT 128)
+    string(TOUPPER "${head}" head)
+    string(SUBSTRING "${head}" 0 4 magic)
+    if(magic STREQUAL "4D5A") # "MZ": PE
+        string(SUBSTRING "${head}" 120 2 b0)
+        string(SUBSTRING "${head}" 122 2 b1)
+        string(SUBSTRING "${head}" 124 2 b2)
+        string(SUBSTRING "${head}" 126 2 b3)
+        math(EXPR peoff "0x${b3}${b2}${b1}${b0}" OUTPUT_FORMAT DECIMAL)
+        file(READ "${path}" mach HEX OFFSET ${peoff} LIMIT 6)
+        string(TOUPPER "${mach}" mach)
+        string(SUBSTRING "${mach}" 8 2 m0)
+        string(SUBSTRING "${mach}" 10 2 m1)
+        math(EXPR machine "0x${m1}${m0}" OUTPUT_FORMAT DECIMAL)
+        if(machine EQUAL 43620) # 0xAA64
+            set(fileArch "arm64")
+        elseif(machine EQUAL 452 OR machine EQUAL 448) # 0x01C4, 0x01C0
+            set(fileArch "arm32")
+        elseif(machine EQUAL 34404) # 0x8664
+            set(fileArch "x64")
+        elseif(machine EQUAL 332) # 0x014C
+            set(fileArch "x32")
+        endif()
+    elseif(magic STREQUAL "7F454C46") # ELF
+        string(SUBSTRING "${head}" 36 4 m_le) # e_machine, 2 bytes LE
+        string(SUBSTRING "${m_le}" 0 2 m0)
+        string(SUBSTRING "${m_le}" 2 2 m1)
+        math(EXPR machine "0x${m1}${m0}" OUTPUT_FORMAT DECIMAL)
+        if(machine EQUAL 183) # EM_AARCH64
+            set(fileArch "arm64")
+        elseif(machine EQUAL 62) # EM_X86_64
+            set(fileArch "x64")
+        elseif(machine EQUAL 40) # EM_ARM
+            set(fileArch "arm32")
+        elseif(machine EQUAL 3) # EM_386
+            set(fileArch "x32")
+        endif()
+    elseif(magic STREQUAL "CFFAEDFE") # Mach-O 64
+        string(SUBSTRING "${head}" 8 8 ct) # cputype, 4 bytes LE
+        if(ct STREQUAL "0C000001") # CPU_TYPE_ARM64
+            set(fileArch "arm64")
+        elseif(ct STREQUAL "07000001") # CPU_TYPE_X86_64
+            set(fileArch "x64")
+        endif()
+    endif()
+    set(${arch} "${fileArch}" PARENT_SCOPE)
+endfunction(check_file_arch)
 
 
 #  ███████ ███    ██ ████████ ██████  ██    ██     ██████   ██████  ██ ███    ██ ████████ ███████

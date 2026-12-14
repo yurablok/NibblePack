@@ -1,0 +1,4 @@
+comment = 'NibblePack: decode application-packed time-series blobs'
+default_version = '@NIBBLEPACK_EXT_VERSION@-pg@PG_VERSION_SHORT@'
+module_pathname = '$libdir/pg_nibblepack'
+relocatable = true

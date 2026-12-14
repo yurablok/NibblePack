@@ -1,7 +1,5 @@
 cmake_minimum_required(VERSION 3.12)
 
-project(NibblePack C CXX)
-
 option(NibblePackCppLib "Build NibblePack C++ lib" ON)
 
 if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -16,6 +14,8 @@ if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
     option(NibblePackCppTests "Build NibblePack C++ tests" ON)
     set(BUILD_SHARED_LIBS FALSE)
 endif()
+
+project(NibblePack C CXX)
 
 if(NibblePackCppLib)
     add_library(NibblePackCpp STATIC
@@ -33,7 +33,7 @@ if(NibblePackCppLib)
         set(MSGPACK_BUILD_EXAMPLES OFF)
         fetch_git("deps/msgpack-c"
             https://github.com/msgpack/msgpack-c.git c-7.0.2 NO)
-        add_subdirectory("deps/msgpack-c")
+        add_subdirectory("deps/msgpack-c" EXCLUDE_FROM_ALL)
 
         fetch_git("deps/string-view-lite"
             https://github.com/martinmoene/string-view-lite.git v1.8.2 NO)
@@ -41,7 +41,7 @@ if(NibblePackCppLib)
         fetch_git("deps/cpp-msgpack-without-dom"
             https://github.com/yurablok/cpp-msgpack-without-dom.git main NO)
 
-        add_subdirectory("deps/cpp-msgpack-without-dom")
+        add_subdirectory("deps/cpp-msgpack-without-dom" EXCLUDE_FROM_ALL)
 
         add_executable(TestNibblePackCpp
             "cpp/tests.cpp"
@@ -77,4 +77,9 @@ if(NibblePackCppLib)
         )
         set_target_properties(TestNibblePackCpp11 PROPERTIES CXX_STANDARD 11)
     endif()
+endif()
+
+option(pgNibblePack "Build PostgreSQL NibblePack-extension" ON)
+if(NibblePackCppLib AND pgNibblePack)
+    add_subdirectory("sql/PostgreSQL")
 endif()
