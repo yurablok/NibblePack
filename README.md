@@ -179,6 +179,110 @@ reader.parse(lambda value:
 )
 ```
 
+## TypeScript example
+
+```jsonc
+{
+  "number": 123,
+  "array": [
+    "string",
+    null,
+    {}
+  ]
+}
+```
+
+Object-based API:
+
+```ts
+import { Niblp } from "./NibblePack.ts";
+
+const writer = new Niblp.Writer();
+writer.write({
+    number: 123,
+    array: [
+        "string",
+        null,
+        {}
+    ]
+});
+
+const reader = new Niblp.Reader();
+reader.assign(writer.buffer);
+const packet = reader.parse() as {
+    number: number;
+    array: [
+        string,
+        null,
+        Record<string, never>
+    ];
+};
+```
+
+Callback-based DOM-less API:
+
+```ts
+import { Niblp } from "./NibblePack.ts";
+
+const writer = new Niblp.Writer();
+writer.map((map) => {
+    map
+    .key("number").value(123)
+    .key("array").array((array) => {
+        array
+        .value("string")
+        .value(null)
+        .map();
+    });
+});
+writer.buffer;
+
+
+const reader = new Niblp.Reader();
+reader.assign(writer.buffer);
+reader.parse((value) => {
+    if (!value.isMap()) {
+        return;
+    }
+    value.map((key, value) => {
+        if (!key.isString()) {
+            return;
+        }
+        switch (key.asString()) {
+        case "number":
+            if (!value.isNumber()) {
+                return;
+            }
+            console.assert(value.asInt() === 123n);
+            console.assert(value.asFloat32() === 123.0);
+            break;
+        case "array":
+            if (!value.isArray()) {
+                return;
+            }
+            value.array((index, value) => {
+                switch (index) {
+                case 0:
+                    console.assert(value.isString());
+                    break;
+                case 1:
+                    console.assert(value.isNull());
+                    break;
+                case 2:
+                    console.assert(value.isMap());
+                    break;
+                default:
+                    break;
+                }
+            });
+            break;
+        default:
+            break;
+        }
+    });
+});
+```
+
 ## PostgreSQL Example
 
 ### Build
